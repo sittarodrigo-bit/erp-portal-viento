@@ -2172,10 +2172,9 @@
             retiroOrigenSel = 'caja_abierta';
             retiroIdCierre  = null;
             retiroTicketData = null;
-            // Cargar cierres pendientes del local
+            // Cargar TODOS los cierres pendientes (todos los locales)
             try {
-                var url = API+'/api/pos/cierres_pendientes'+(localActual?'?id_local='+localActual.id:'');
-                var resp = await fetch(url).then(function(r){return r.json();});
+                var resp = await fetch(API+'/api/pos/cierres_pendientes').then(function(r){return r.json();});
                 retiroCierres = resp.cierres || [];
             } catch(e) { retiroCierres = []; }
             renderizarOrigenes();
@@ -2193,18 +2192,27 @@
                 +'<span class="text-xs text-yellow-500">Turno en curso</span>'
                 +'</div></div>';
             if(retiroCierres.length){
-                html += '<p class="text-xs text-gray-600 font-bold mt-3 mb-1">Cierres anteriores pendientes</p>';
+                // Agrupar por local
+                var porLocal = {};
                 retiroCierres.forEach(function(c){
-                    var saldo = parseFloat(c.saldo_disponible||c.monto_cierre||0);
-                    var fecha = c.fecha_cierre ? c.fecha_cierre.substring(0,16).replace('T',' ') : '';
-                    html += '<div onclick="selOrigenRetiro(\'cierre_anterior\','+c.id+',this)" '
-                        +'id="origen-cierre-'+c.id+'" class="retiro-origen-btn cursor-pointer border-2 border-gray-700 rounded-xl px-3 py-2.5 hover:border-yellow-700">'
-                        +'<div class="flex justify-between items-center">'
-                        +'<span class="font-bold text-white text-sm">🗃️ Cierre #'+c.id+'</span>'
-                        +'<span class="text-green-400 font-bold text-sm">$ '+saldo.toLocaleString(\'es-AR\')+'</span>'
-                        +'</div>'
-                        +'<div class="text-xs text-gray-500 mt-0.5">'+fecha+' · '+(c.nombre_responsable||'')+'</div>'
-                        +'</div>';
+                    var nombreLocal = c.nombre_local || 'Sin local';
+                    if(!porLocal[nombreLocal]) porLocal[nombreLocal] = [];
+                    porLocal[nombreLocal].push(c);
+                });
+                Object.keys(porLocal).forEach(function(nombreLocal){
+                    html += '<p class="text-xs text-gray-500 font-bold mt-3 mb-1 uppercase tracking-wider">🏪 '+nombreLocal+'</p>';
+                    porLocal[nombreLocal].forEach(function(c){
+                        var saldo = parseFloat(c.saldo_disponible||c.monto_cierre||0);
+                        var fecha = c.fecha_cierre ? c.fecha_cierre.substring(0,16).replace('T',' ') : '';
+                        html += '<div onclick="selOrigenRetiro(\'cierre_anterior\','+c.id+',this)" '
+                            +'id="origen-cierre-'+c.id+'" class="retiro-origen-btn cursor-pointer border-2 border-gray-700 rounded-xl px-3 py-2.5 hover:border-yellow-700">'
+                            +'<div class="flex justify-between items-center">'
+                            +'<span class="font-bold text-white text-sm">🗃️ Cierre #'+c.id+'</span>'
+                            +'<span class="text-green-400 font-bold text-sm">$ '+saldo.toLocaleString('es-AR')+'</span>'
+                            +'</div>'
+                            +'<div class="text-xs text-gray-500 mt-0.5">'+fecha+' · '+(c.nombre_responsable||'')+'</div>'
+                            +'</div>';
+                    });
                 });
             }
             cont.innerHTML = html;
