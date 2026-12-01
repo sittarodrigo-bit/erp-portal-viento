@@ -171,6 +171,36 @@ def _migrar_bd():
                 error TEXT
             )
         """)
+        # Saldo disponible en cierres (para retiros parciales desde cierres anteriores)
+        cur.execute("""
+            ALTER TABLE pos_cajas
+            ADD COLUMN IF NOT EXISTS saldo_retiro NUMERIC(12,2)
+        """)
+        # Columna origen en retiros_caja (si viene de un cierre anterior)
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS retiros_caja (
+                id SERIAL PRIMARY KEY,
+                fecha TIMESTAMPTZ DEFAULT NOW(),
+                id_caja INTEGER NOT NULL,
+                id_local INTEGER,
+                id_empleado INTEGER,
+                nombre_empleado TEXT,
+                monto NUMERIC(12,2) NOT NULL,
+                motivo TEXT,
+                codigo_usado TEXT,
+                id_codigo INTEGER,
+                origen TEXT DEFAULT 'caja_abierta',
+                id_cierre_origen INTEGER
+            )
+        """)
+        for col, defn in [
+            ('origen',           "TEXT DEFAULT 'caja_abierta'"),
+            ('id_cierre_origen', 'INTEGER'),
+        ]:
+            try:
+                cur.execute(f"ALTER TABLE retiros_caja ADD COLUMN IF NOT EXISTS {col} {defn}")
+            except Exception:
+                conn.rollback()
         # Códigos de autorización de un solo uso para retiros de caja
         cur.execute("""
             CREATE TABLE IF NOT EXISTS codigos_retiro (
@@ -9947,18 +9977,15 @@ def cierres_pendientes_retiro(id_local: Optional[int] = None):
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         try:
-            if id_local:
-                cur.execute("""SELECT id, nombre_local, nombre_responsable, fecha_cierre::text,
-                                      COALESCE(monto_cierre,0) AS monto_cierre, COALESCE(total_efectivo,0) AS total_efectivo
-                               FROM pos_cajas
-                               WHERE estado='cerrada' AND COALESCE(retirado,false)=false AND id_local=%s
-                               ORDER BY fecha_cierre DESC""", (id_local,))
-            else:
-                cur.execute("""SELECT id, nombre_local, nombre_responsable, fecha_cierre::text,
-                                      COALESCE(monto_cierre,0) AS monto_cierre, COALESCE(total_efectivo,0) AS total_efectivo
-                               FROM pos_cajas
-                               WHERE estado='cerrada' AND COALESCE(retirado,false)=false
-                               ORDER BY fecha_cierre DESC""")
+            filtro = "AND id_local=%s" if id_local else ""
+            params = [id_local] if id_local else []
+            cur.execute(f"""SELECT id, nombre_local, nombre_responsable, fecha_cierre::text,
+                                  COALESCE(monto_cierre,0) AS monto_cierre,
+                                  COALESCE(total_efectivo,0) AS total_efectivo,
+                                  COALESCE(saldo_retiro, monto_cierre, 0) AS saldo_disponible
+                           FROM pos_cajas
+                           WHERE estado='cerrada' AND COALESCE(retirado,false)=false {filtro}
+                           ORDER BY fecha_cierre DESC""", params)
             lista = fetchall_dict(cur)
             total_efectivo = sum(float(c.get('total_efectivo') or 0) for c in lista)
             total_general = sum(float(c.get('monto_cierre') or 0) for c in lista)
@@ -10043,56 +10070,119 @@ def listar_codigos_retiro():
         liberar_conexion(conn)
 
 class RetiroParcialData(BaseModel):
-    id_caja: int
+    id_caja: int                        # caja activa del empleado (siempre requerida)
     id_local: Optional[int] = None
     id_empleado: Optional[int] = None
     nombre_empleado: Optional[str] = None
     monto: float
     motivo: Optional[str] = None
     codigo: str
+    origen: str = 'caja_abierta'       # 'caja_abierta' | 'cierre_anterior'
+    id_cierre_origen: Optional[int] = None  # id de pos_cajas si origen='cierre_anterior'
 
 @app.post("/api/retiros/registrar")
 def registrar_retiro_parcial(data: RetiroParcialData):
-    """Valida el código y registra el retiro parcial."""
+    """Valida el código y registra el retiro parcial (desde caja abierta o cierre anterior)."""
     conn = obtener_conexion()
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
-        # Verificar código
+        # 1. Verificar código
         cur.execute("SELECT id, usado FROM codigos_retiro WHERE codigo=%s", (data.codigo.upper().strip(),))
         cod = cur.fetchone()
         if not cod:
             raise HTTPException(status_code=400, detail="Código inválido.")
         if cod['usado']:
             raise HTTPException(status_code=400, detail="Ese código ya fue utilizado.")
-        # Verificar que la caja existe y está abierta
-        cur.execute("SELECT id, estado, id_local FROM pos_cajas WHERE id=%s", (data.id_caja,))
-        caja = cur.fetchone()
-        if not caja:
-            raise HTTPException(status_code=404, detail="Caja no encontrada.")
-        if caja['estado'] != 'abierta':
-            raise HTTPException(status_code=400, detail="La caja no está abierta.")
-        # Registrar retiro
+
+        # 2. Verificar origen y saldo disponible
+        id_local_real = data.id_local
+        saldo_anterior = None
+        saldo_nuevo = None
+        cierre_info = None
+
+        if data.origen == 'cierre_anterior':
+            if not data.id_cierre_origen:
+                raise HTTPException(status_code=400, detail="Falta id_cierre_origen.")
+            cur.execute("""SELECT id, estado, id_local, nombre_local, nombre_responsable,
+                                  fecha_cierre::text,
+                                  COALESCE(monto_cierre,0) AS monto_cierre,
+                                  COALESCE(saldo_retiro, monto_cierre, 0) AS saldo_disponible
+                           FROM pos_cajas WHERE id=%s""", (data.id_cierre_origen,))
+            cierre_info = cur.fetchone()
+            if not cierre_info:
+                raise HTTPException(status_code=404, detail="Cierre no encontrado.")
+            if cierre_info['estado'] != 'cerrada':
+                raise HTTPException(status_code=400, detail="Ese cierre no está cerrado.")
+            saldo_anterior = float(cierre_info['saldo_disponible'])
+            if data.monto > saldo_anterior:
+                raise HTTPException(status_code=400,
+                    detail=f"Monto supera el saldo disponible ($ {saldo_anterior:,.0f}).".replace(",","."))
+            saldo_nuevo = round(saldo_anterior - data.monto, 2)
+            id_local_real = id_local_real or cierre_info['id_local']
+        else:
+            # caja abierta: solo verificar que exista y esté abierta
+            cur.execute("SELECT id, estado, id_local FROM pos_cajas WHERE id=%s", (data.id_caja,))
+            caja = cur.fetchone()
+            if not caja:
+                raise HTTPException(status_code=404, detail="Caja no encontrada.")
+            if caja['estado'] != 'abierta':
+                raise HTTPException(status_code=400, detail="La caja no está abierta.")
+            id_local_real = id_local_real or caja['id_local']
+
+        # 3. Registrar retiro
         cur.execute("""INSERT INTO retiros_caja
-                       (id_caja, id_local, id_empleado, nombre_empleado, monto, motivo, codigo_usado, id_codigo)
-                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
-                    (data.id_caja, data.id_local or caja['id_local'],
-                     data.id_empleado, data.nombre_empleado,
-                     data.monto, data.motivo, data.codigo.upper().strip(), cod['id']))
+                       (id_caja, id_local, id_empleado, nombre_empleado, monto, motivo,
+                        codigo_usado, id_codigo, origen, id_cierre_origen)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (data.id_caja, id_local_real, data.id_empleado, data.nombre_empleado,
+                     data.monto, data.motivo, data.codigo.upper().strip(), cod['id'],
+                     data.origen, data.id_cierre_origen))
         retiro_id = cur.fetchone()['id']
-        # Marcar código como usado
+
+        # 4. Marcar código como usado
         cur.execute("""UPDATE codigos_retiro SET usado=true, usado_en=NOW(),
-                              usado_por_nombre=%s, id_retiro=%s
-                       WHERE id=%s""",
+                              usado_por_nombre=%s, id_retiro=%s WHERE id=%s""",
                     (data.nombre_empleado, retiro_id, cod['id']))
+
+        # 5. Actualizar saldo del cierre si aplica
+        if data.origen == 'cierre_anterior' and saldo_nuevo is not None:
+            cur.execute("UPDATE pos_cajas SET saldo_retiro=%s WHERE id=%s",
+                        (saldo_nuevo, data.id_cierre_origen))
+
         conn.commit()
-        # Notificación WSP al admin
+
+        # 6. Notificación WSP
         import threading
         def _notif():
+            origen_txt = "caja actual" if data.origen == 'caja_abierta' else f"cierre #{data.id_cierre_origen}"
             titulo = f"💵 Retiro de caja — ${data.monto:,.0f}".replace(",",".")
-            detalle = f"Empleado: {data.nombre_empleado or '?'}\nMotivo: {data.motivo or '—'}\nCódigo: {data.codigo.upper()}"
+            detalle = (f"Empleado: {data.nombre_empleado or '?'}\n"
+                       f"Origen: {origen_txt}\n"
+                       f"Motivo: {data.motivo or '—'}\n"
+                       f"Código: {data.codigo.upper()}"
+                       + (f"\nSaldo restante en cierre: ${saldo_nuevo:,.0f}".replace(",",".") if saldo_nuevo is not None else ""))
             _notificar_wsp(titulo, detalle)
         threading.Thread(target=_notif, daemon=True).start()
-        return {"status": "ok", "id_retiro": retiro_id}
+
+        # 7. Datos para el ticket
+        ticket = {
+            "id_retiro": retiro_id,
+            "fecha": None,  # se imprime en el frontend con la hora del cliente
+            "empleado": data.nombre_empleado,
+            "monto": data.monto,
+            "motivo": data.motivo,
+            "codigo": data.codigo.upper(),
+            "origen": data.origen,
+            "id_cierre_origen": data.id_cierre_origen,
+        }
+        if cierre_info:
+            ticket["cierre_local"]       = cierre_info.get('nombre_local','')
+            ticket["cierre_responsable"] = cierre_info.get('nombre_responsable','')
+            ticket["cierre_fecha"]       = cierre_info.get('fecha_cierre','')
+            ticket["saldo_anterior"]     = saldo_anterior
+            ticket["saldo_restante"]     = saldo_nuevo
+
+        return {"status": "ok", "id_retiro": retiro_id, "ticket": ticket}
     except HTTPException:
         raise
     except Exception as e:
@@ -10112,7 +10202,7 @@ def historial_retiros(id_caja: Optional[int] = None, id_local: Optional[int] = N
         if id_local: cond.append("id_local=%s"); params.append(id_local)
         where = ("WHERE " + " AND ".join(cond)) if cond else ""
         cur.execute(f"""SELECT id, fecha::text, id_caja, id_local, nombre_empleado,
-                               monto, motivo, codigo_usado
+                               monto, motivo, codigo_usado, origen, id_cierre_origen
                         FROM retiros_caja {where} ORDER BY id DESC LIMIT %s""",
                     params + [limite])
         return fetchall_dict(cur)

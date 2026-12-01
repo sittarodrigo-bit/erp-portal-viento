@@ -120,12 +120,17 @@
 
     <!-- MODAL RETIRO PARCIAL -->
     <div id="modal-retiro" class="modal-oculto fixed inset-0 bg-black/80 items-center justify-center z-50">
-        <div class="bg-gray-900 border border-yellow-800 rounded-2xl p-6 w-[380px] shadow-2xl">
+        <div class="bg-gray-900 border border-yellow-800 rounded-2xl p-6 w-[400px] shadow-2xl max-h-[90vh] overflow-y-auto">
             <div class="flex justify-between items-center mb-4">
                 <h3 class="text-lg font-bold text-yellow-400">💵 Retiro parcial de caja</h3>
                 <button onclick="cerrarModalRetiro()" class="text-gray-500 hover:text-white text-2xl leading-none">×</button>
             </div>
+
+            <!-- PASO 1: origen + monto + motivo -->
             <div id="retiro-paso1">
+                <label class="block text-xs text-gray-500 font-bold mb-2">¿De dónde retirás?</label>
+                <div id="retiro-origenes" class="space-y-2 mb-4"></div>
+
                 <label class="block text-xs text-gray-500 font-bold mb-1">Monto a retirar ($)</label>
                 <input type="number" id="retiro-monto" min="1" step="0.01"
                     class="w-full bg-black border border-yellow-700 text-white rounded-lg p-3 mb-3 font-bold text-2xl text-center"
@@ -136,13 +141,16 @@
                     placeholder="Ej: compra de insumos, pago proveedor...">
                 <button onclick="retiroPaso2()" class="w-full bg-yellow-600 hover:bg-yellow-500 text-black font-bold py-3 rounded-xl">Continuar →</button>
             </div>
+
+            <!-- PASO 2: código -->
             <div id="retiro-paso2" class="hidden">
-                <div class="bg-black rounded-xl p-4 mb-4 text-center">
-                    <p class="text-gray-500 text-xs mb-1">Retiro solicitado</p>
-                    <p id="retiro-resumen-monto" class="text-yellow-400 font-bold text-3xl">$ 0</p>
-                    <p id="retiro-resumen-motivo" class="text-gray-400 text-sm mt-1"></p>
+                <div class="bg-black rounded-xl p-4 mb-4">
+                    <p class="text-gray-500 text-xs mb-1 text-center">Retiro solicitado</p>
+                    <p id="retiro-resumen-monto" class="text-yellow-400 font-bold text-3xl text-center">$ 0</p>
+                    <p id="retiro-resumen-origen" class="text-gray-500 text-xs text-center mt-1"></p>
+                    <p id="retiro-resumen-motivo" class="text-gray-400 text-sm text-center"></p>
                 </div>
-                <p class="text-gray-400 text-sm text-center mb-3">Ingresá el código de autorización que te dio el administrador:</p>
+                <p class="text-gray-400 text-sm text-center mb-3">Ingresá el código de autorización:</p>
                 <input type="text" id="retiro-codigo" maxlength="6"
                     class="w-full bg-black border border-yellow-700 text-white rounded-lg p-3 mb-4 font-bold text-3xl text-center tracking-[0.4em] uppercase"
                     placeholder="XXXXXX" oninput="this.value=this.value.toUpperCase()">
@@ -152,11 +160,14 @@
                     <button onclick="confirmarRetiro()" id="btn-confirmar-retiro" class="flex-1 bg-yellow-600 hover:bg-yellow-500 text-black font-bold py-3 rounded-xl">Confirmar</button>
                 </div>
             </div>
-            <div id="retiro-paso3" class="hidden text-center py-4">
+
+            <!-- PASO 3: OK + ticket -->
+            <div id="retiro-paso3" class="hidden text-center py-2">
                 <div class="text-5xl mb-3">✅</div>
                 <p class="text-green-400 font-bold text-lg">Retiro registrado</p>
-                <p id="retiro-ok-txt" class="text-gray-400 text-sm mt-2"></p>
-                <button onclick="cerrarModalRetiro()" class="mt-5 w-full bg-gray-800 hover:bg-gray-700 text-white font-bold py-3 rounded-xl">Cerrar</button>
+                <p id="retiro-ok-txt" class="text-gray-400 text-sm mt-2 mb-5"></p>
+                <button onclick="imprimirTicketRetiro()" class="w-full border border-yellow-700 text-yellow-400 hover:text-yellow-300 font-bold py-3 rounded-xl mb-3">🖨️ Imprimir ticket</button>
+                <button onclick="cerrarModalRetiro()" class="w-full bg-gray-800 hover:bg-gray-700 text-white font-bold py-3 rounded-xl">Cerrar</button>
             </div>
         </div>
     </div>
@@ -2147,16 +2158,69 @@
         }
 
         // ── RETIRO PARCIAL DE CAJA ──
-        function abrirModalRetiro() {
+        var retiroOrigenSel = 'caja_abierta';   // 'caja_abierta' | 'cierre_anterior'
+        var retiroIdCierre  = null;
+        var retiroCierres   = [];
+        var retiroTicketData = null;
+
+        async function abrirModalRetiro() {
             if(!cajaActual || !cajaActual.id){ alert('No hay caja abierta.'); return; }
-            retiroPaso1();
             document.getElementById('retiro-monto').value='';
             document.getElementById('retiro-motivo').value='';
             document.getElementById('retiro-codigo').value='';
             document.getElementById('retiro-error').classList.add('hidden');
+            retiroOrigenSel = 'caja_abierta';
+            retiroIdCierre  = null;
+            retiroTicketData = null;
+            // Cargar cierres pendientes del local
+            try {
+                var url = API+'/api/pos/cierres_pendientes'+(localActual?'?id_local='+localActual.id:'');
+                var resp = await fetch(url).then(function(r){return r.json();});
+                retiroCierres = resp.cierres || [];
+            } catch(e) { retiroCierres = []; }
+            renderizarOrigenes();
+            retiroPaso1();
             document.getElementById('modal-retiro').classList.replace('modal-oculto','modal-visible');
             document.getElementById('retiro-monto').focus();
         }
+
+        function renderizarOrigenes() {
+            var cont = document.getElementById('retiro-origenes');
+            var html = '<div onclick="selOrigenRetiro(\'caja_abierta\',null,this)" id="origen-caja" '
+                +'class="retiro-origen-btn cursor-pointer border-2 border-yellow-600 bg-yellow-900/20 rounded-xl px-3 py-2.5">'
+                +'<div class="flex justify-between items-center">'
+                +'<span class="font-bold text-yellow-400 text-sm">📦 Caja actual</span>'
+                +'<span class="text-xs text-yellow-500">Turno en curso</span>'
+                +'</div></div>';
+            if(retiroCierres.length){
+                html += '<p class="text-xs text-gray-600 font-bold mt-3 mb-1">Cierres anteriores pendientes</p>';
+                retiroCierres.forEach(function(c){
+                    var saldo = parseFloat(c.saldo_disponible||c.monto_cierre||0);
+                    var fecha = c.fecha_cierre ? c.fecha_cierre.substring(0,16).replace('T',' ') : '';
+                    html += '<div onclick="selOrigenRetiro(\'cierre_anterior\','+c.id+',this)" '
+                        +'id="origen-cierre-'+c.id+'" class="retiro-origen-btn cursor-pointer border-2 border-gray-700 rounded-xl px-3 py-2.5 hover:border-yellow-700">'
+                        +'<div class="flex justify-between items-center">'
+                        +'<span class="font-bold text-white text-sm">🗃️ Cierre #'+c.id+'</span>'
+                        +'<span class="text-green-400 font-bold text-sm">$ '+saldo.toLocaleString(\'es-AR\')+'</span>'
+                        +'</div>'
+                        +'<div class="text-xs text-gray-500 mt-0.5">'+fecha+' · '+(c.nombre_responsable||'')+'</div>'
+                        +'</div>';
+                });
+            }
+            cont.innerHTML = html;
+        }
+
+        function selOrigenRetiro(origen, idCierre, el) {
+            retiroOrigenSel = origen;
+            retiroIdCierre  = idCierre;
+            document.querySelectorAll('.retiro-origen-btn').forEach(function(b){
+                b.classList.remove('border-yellow-600','bg-yellow-900/20');
+                b.classList.add('border-gray-700');
+            });
+            el.classList.remove('border-gray-700');
+            el.classList.add('border-yellow-600','bg-yellow-900/20');
+        }
+
         function cerrarModalRetiro() {
             document.getElementById('modal-retiro').classList.replace('modal-visible','modal-oculto');
         }
@@ -2170,7 +2234,18 @@
             if(!monto || monto <= 0){ alert('Ingresá un monto válido.'); return; }
             var motivo = document.getElementById('retiro-motivo').value.trim();
             if(!motivo){ alert('Ingresá el motivo del retiro.'); return; }
+            // Validar saldo si es cierre anterior
+            if(retiroOrigenSel === 'cierre_anterior' && retiroIdCierre) {
+                var cierre = retiroCierres.find(function(c){return c.id===retiroIdCierre;});
+                if(cierre){
+                    var saldo = parseFloat(cierre.saldo_disponible||cierre.monto_cierre||0);
+                    if(monto > saldo){ alert('El monto supera el saldo disponible ($ '+saldo.toLocaleString('es-AR')+').'); return; }
+                }
+            }
+            var origenTxt = retiroOrigenSel === 'caja_abierta' ? 'Caja actual'
+                : 'Cierre #'+retiroIdCierre;
             document.getElementById('retiro-resumen-monto').textContent = '$ '+monto.toLocaleString('es-AR');
+            document.getElementById('retiro-resumen-origen').textContent = origenTxt;
             document.getElementById('retiro-resumen-motivo').textContent = motivo;
             document.getElementById('retiro-codigo').value='';
             document.getElementById('retiro-error').classList.add('hidden');
@@ -2189,31 +2264,89 @@
             btn.disabled=true; btn.textContent='Verificando...';
             errEl.classList.add('hidden');
             try {
+                var payload = {
+                    id_caja: cajaActual.id,
+                    id_local: localActual ? localActual.id : null,
+                    id_empleado: posUsuario ? posUsuario.id_empleado : null,
+                    nombre_empleado: posUsuario ? (posUsuario.nombre+' '+(posUsuario.apellido||'')) : null,
+                    monto: monto,
+                    motivo: motivo,
+                    codigo: codigo,
+                    origen: retiroOrigenSel,
+                    id_cierre_origen: retiroIdCierre || null
+                };
                 var r = await fetch(API+'/api/retiros/registrar', {
-                    method:'POST',
-                    headers:{'Content-Type':'application/json'},
-                    body: JSON.stringify({
-                        id_caja: cajaActual.id,
-                        id_local: localActual ? localActual.id : null,
-                        id_empleado: posUsuario ? posUsuario.id_empleado : null,
-                        nombre_empleado: posUsuario ? (posUsuario.nombre+' '+(posUsuario.apellido||'')) : null,
-                        monto: monto,
-                        motivo: motivo,
-                        codigo: codigo
-                    })
+                    method:'POST', headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify(payload)
                 });
                 var data = await r.json();
                 if(!r.ok){ throw new Error(data.detail||'Error'); }
+                retiroTicketData = data.ticket || null;
+                // Actualizar saldo en la lista si fue de cierre
+                if(retiroOrigenSel==='cierre_anterior' && retiroIdCierre && retiroTicketData && retiroTicketData.saldo_restante!==undefined){
+                    var ci = retiroCierres.find(function(c){return c.id===retiroIdCierre;});
+                    if(ci) ci.saldo_disponible = retiroTicketData.saldo_restante;
+                }
                 document.getElementById('retiro-paso2').classList.add('hidden');
                 document.getElementById('retiro-paso3').classList.remove('hidden');
-                document.getElementById('retiro-ok-txt').textContent =
-                    '$ '+monto.toLocaleString('es-AR')+' · '+motivo;
+                var txt = '$ '+monto.toLocaleString('es-AR')+' · '+motivo;
+                if(retiroTicketData && retiroTicketData.saldo_restante!==undefined){
+                    txt += '\nSaldo restante en cierre: $ '+parseFloat(retiroTicketData.saldo_restante).toLocaleString('es-AR');
+                }
+                document.getElementById('retiro-ok-txt').textContent = txt;
             } catch(e) {
                 errEl.textContent = e.message || 'Código incorrecto o ya utilizado.';
                 errEl.classList.remove('hidden');
             } finally {
                 btn.disabled=false; btn.textContent='Confirmar';
             }
+        }
+
+        function imprimirTicketRetiro() {
+            var t = retiroTicketData;
+            var ahora = new Date().toLocaleString('es-AR',{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});
+            var local = localActual ? localActual.nombre : '';
+            var emp   = posUsuario ? (posUsuario.nombre+' '+(posUsuario.apellido||'')) : '—';
+            var origenTxt = (t && t.origen==='cierre_anterior')
+                ? ('Cierre anterior #'+(t.id_cierre_origen||''))
+                : 'Caja en curso';
+            var html = '<html><head><title>Ticket retiro</title>'
+                +'<style>body{font-family:Arial,sans-serif;width:300px;margin:0 auto;padding:16px;font-size:12px}'
+                +'h1{font-size:14px;text-align:center;margin:0 0 4px}p{margin:2px 0}'
+                +'.sep{border-top:1px dashed #999;margin:8px 0}'
+                +'.big{font-size:20px;font-weight:bold;text-align:center;margin:8px 0}'
+                +'.row{display:flex;justify-content:space-between}'
+                +'.label{color:#555}.val{font-weight:bold}'
+                +'</style></head><body>'
+                +'<h1>PORTAL DEL VIENTO</h1>'
+                +'<p style="text-align:center;color:#555">RETIRO PARCIAL DE CAJA</p>'
+                +'<div class="sep"></div>'
+                +'<p><span class="label">Local:</span> <span class="val">'+local+'</span></p>'
+                +'<p><span class="label">Empleado:</span> <span class="val">'+emp+'</span></p>'
+                +'<p><span class="label">Fecha:</span> <span class="val">'+ahora+'</span></p>'
+                +'<p><span class="label">Código:</span> <span class="val">'+(t?t.codigo:'—')+'</span></p>'
+                +'<div class="sep"></div>'
+                +'<p><span class="label">Origen:</span> <span class="val">'+origenTxt+'</span></p>';
+            if(t && t.origen==='cierre_anterior'){
+                html += '<p><span class="label">Cierre resp.:</span> <span class="val">'+(t.cierre_responsable||'—')+'</span></p>';
+                html += '<p><span class="label">Cierre fecha:</span> <span class="val">'+(t.cierre_fecha||'—').substring(0,16).replace('T',' ')+'</span></p>';
+                html += '<div class="sep"></div>'
+                    +'<div class="row"><span class="label">Saldo anterior:</span><span class="val">$ '+parseFloat(t.saldo_anterior||0).toLocaleString('es-AR')+'</span></div>';
+            }
+            html += '<div class="sep"></div>'
+                +'<p><span class="label">Motivo:</span> <span class="val">'+(t?t.motivo:'—')+'</span></p>'
+                +'<div class="big">$ '+parseFloat(t?t.monto:0).toLocaleString('es-AR')+'</div>'
+                +'<div class="sep"></div>';
+            if(t && t.saldo_restante!==undefined){
+                html += '<div class="row" style="font-size:13px"><span class="label">Saldo restante en cierre:</span>'
+                    +'<span class="val">$ '+parseFloat(t.saldo_restante).toLocaleString('es-AR')+'</span></div>'
+                    +'<div class="sep"></div>';
+            }
+            html += '<p style="text-align:center;color:#999;font-size:10px">Retiro N° '+(t?t.id_retiro:'—')+'</p>'
+                +'</body></html>';
+            var w = window.open('','_blank','width=350,height=600');
+            w.document.write(html); w.document.close(); w.focus();
+            setTimeout(function(){ w.print(); }, 300);
         }
 
         // ── PLANILLA HORARIA (POS) ──
