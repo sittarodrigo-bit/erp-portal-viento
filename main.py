@@ -171,6 +171,34 @@ def _migrar_bd():
                 error TEXT
             )
         """)
+        # Códigos de autorización de un solo uso para retiros de caja
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS codigos_retiro (
+                id SERIAL PRIMARY KEY,
+                codigo TEXT NOT NULL UNIQUE,
+                creado TIMESTAMPTZ DEFAULT NOW(),
+                usado BOOLEAN DEFAULT false,
+                usado_en TIMESTAMPTZ,
+                usado_por_id INTEGER,
+                usado_por_nombre TEXT,
+                id_retiro INTEGER
+            )
+        """)
+        # Retiros parciales de caja
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS retiros_caja (
+                id SERIAL PRIMARY KEY,
+                fecha TIMESTAMPTZ DEFAULT NOW(),
+                id_caja INTEGER NOT NULL,
+                id_local INTEGER,
+                id_empleado INTEGER,
+                nombre_empleado TEXT,
+                monto NUMERIC(12,2) NOT NULL,
+                motivo TEXT,
+                codigo_usado TEXT,
+                id_codigo INTEGER
+            )
+        """)
         conn.commit()
         liberar_conexion(conn)
     except Exception as e:
@@ -9948,6 +9976,150 @@ def cierres_pendientes_retiro(id_local: Optional[int] = None):
         liberar_conexion(conn)
 
 # ==============================================================================
+# RETIROS PARCIALES DE CAJA
+# ==============================================================================
+import random, string as _string
+
+def _generar_codigo_retiro():
+    """Genera código alfanumérico de 6 chars legibles (sin I, O, 0, 1 para evitar confusión)."""
+    chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    return ''.join(random.choices(chars, k=6))
+
+@app.post("/api/retiros/generar_codigos")
+def generar_codigos_retiro(cantidad: int = 10):
+    """Genera N códigos de un solo uso y los envía por WSP."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor()
+        codigos = []
+        intentos = 0
+        while len(codigos) < cantidad and intentos < 100:
+            intentos += 1
+            c = _generar_codigo_retiro()
+            try:
+                cur.execute("INSERT INTO codigos_retiro (codigo) VALUES (%s) ON CONFLICT DO NOTHING RETURNING codigo", (c,))
+                r = cur.fetchone()
+                if r:
+                    codigos.append(c)
+            except Exception:
+                conn.rollback()
+        conn.commit()
+        # Enviar por WSP
+        lista_txt = '\n'.join([f"{i+1}. {c}" for i, c in enumerate(codigos)])
+        msg = f"🔑 *Códigos de retiro de caja* (uso único)\n\n{lista_txt}\n\n_Guardá este mensaje. Cada código sirve para un solo retiro._"
+        import threading
+        def _enviar():
+            _notificar_wsp.__wrapped__(msg) if hasattr(_notificar_wsp, '__wrapped__') else None
+            try:
+                import urllib.request, json as _j
+                if _WSP_URL and _WSP_KEY and _WSP_ALERTA_NUMERO:
+                    payload = _j.dumps({"numero": _WSP_ALERTA_NUMERO, "mensaje": msg}).encode()
+                    req = urllib.request.Request(
+                        _WSP_URL.rstrip("/") + "/enviar", data=payload,
+                        headers={"Content-Type":"application/json","x-api-key":_WSP_KEY}, method="POST")
+                    urllib.request.urlopen(req, timeout=8)
+                    _log_wsp(_WSP_ALERTA_NUMERO, msg, tipo='codigos_retiro', ok=True)
+            except Exception as ex:
+                _log_wsp(_WSP_ALERTA_NUMERO, msg, tipo='codigos_retiro', ok=False, error=str(ex))
+        threading.Thread(target=_enviar, daemon=True).start()
+        return {"status": "ok", "codigos": codigos}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+@app.get("/api/retiros/codigos")
+def listar_codigos_retiro():
+    """Lista todos los códigos: disponibles y usados."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""SELECT id, codigo, creado::text, usado, usado_en::text,
+                              usado_por_nombre, id_retiro
+                       FROM codigos_retiro ORDER BY id DESC LIMIT 200""")
+        return fetchall_dict(cur)
+    finally:
+        liberar_conexion(conn)
+
+class RetiroParcialData(BaseModel):
+    id_caja: int
+    id_local: Optional[int] = None
+    id_empleado: Optional[int] = None
+    nombre_empleado: Optional[str] = None
+    monto: float
+    motivo: Optional[str] = None
+    codigo: str
+
+@app.post("/api/retiros/registrar")
+def registrar_retiro_parcial(data: RetiroParcialData):
+    """Valida el código y registra el retiro parcial."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        # Verificar código
+        cur.execute("SELECT id, usado FROM codigos_retiro WHERE codigo=%s", (data.codigo.upper().strip(),))
+        cod = cur.fetchone()
+        if not cod:
+            raise HTTPException(status_code=400, detail="Código inválido.")
+        if cod['usado']:
+            raise HTTPException(status_code=400, detail="Ese código ya fue utilizado.")
+        # Verificar que la caja existe y está abierta
+        cur.execute("SELECT id, estado, id_local FROM pos_cajas WHERE id=%s", (data.id_caja,))
+        caja = cur.fetchone()
+        if not caja:
+            raise HTTPException(status_code=404, detail="Caja no encontrada.")
+        if caja['estado'] != 'abierta':
+            raise HTTPException(status_code=400, detail="La caja no está abierta.")
+        # Registrar retiro
+        cur.execute("""INSERT INTO retiros_caja
+                       (id_caja, id_local, id_empleado, nombre_empleado, monto, motivo, codigo_usado, id_codigo)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (data.id_caja, data.id_local or caja['id_local'],
+                     data.id_empleado, data.nombre_empleado,
+                     data.monto, data.motivo, data.codigo.upper().strip(), cod['id']))
+        retiro_id = cur.fetchone()['id']
+        # Marcar código como usado
+        cur.execute("""UPDATE codigos_retiro SET usado=true, usado_en=NOW(),
+                              usado_por_nombre=%s, id_retiro=%s
+                       WHERE id=%s""",
+                    (data.nombre_empleado, retiro_id, cod['id']))
+        conn.commit()
+        # Notificación WSP al admin
+        import threading
+        def _notif():
+            titulo = f"💵 Retiro de caja — ${data.monto:,.0f}".replace(",",".")
+            detalle = f"Empleado: {data.nombre_empleado or '?'}\nMotivo: {data.motivo or '—'}\nCódigo: {data.codigo.upper()}"
+            _notificar_wsp(titulo, detalle)
+        threading.Thread(target=_notif, daemon=True).start()
+        return {"status": "ok", "id_retiro": retiro_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+@app.get("/api/retiros/historial")
+def historial_retiros(id_caja: Optional[int] = None, id_local: Optional[int] = None, limite: int = 100):
+    """Historial de retiros parciales."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cond, params = [], []
+        if id_caja: cond.append("id_caja=%s"); params.append(id_caja)
+        if id_local: cond.append("id_local=%s"); params.append(id_local)
+        where = ("WHERE " + " AND ".join(cond)) if cond else ""
+        cur.execute(f"""SELECT id, fecha::text, id_caja, id_local, nombre_empleado,
+                               monto, motivo, codigo_usado
+                        FROM retiros_caja {where} ORDER BY id DESC LIMIT %s""",
+                    params + [limite])
+        return fetchall_dict(cur)
+    finally:
+        liberar_conexion(conn)
+
+# ==============================================================================
 # RUTAS WEB (HTML)
 # ==============================================================================
 def serve_html(filename: str):
@@ -10496,6 +10668,10 @@ def route_campanas_wsp():
 @app.get("/wsp-log")
 def route_wsp_log():
     return serve_html("wsp_log.html")
+
+@app.get("/retiros-caja")
+def route_retiros_caja():
+    return serve_html("retiros_caja.html")
 
 @app.get("/proveedores")
 def route_proveedores():

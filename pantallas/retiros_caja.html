@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Retiros de caja</title>
+<script src="https://cdn.tailwindcss.com/3.4.17"></script>
+<script>tailwind.config={theme:{extend:{colors:{neon:'#d4ff3f'}}}}</script>
+<style>
+  body { background:#0a0a0a; color:#e5e7eb; font-family:system-ui,sans-serif; }
+  .cod-disponible { background:#14532d22; border:1px solid #166534; color:#4ade80; }
+  .cod-usado      { background:#1f1f1f; border:1px solid #374151; color:#6b7280; text-decoration:line-through; }
+</style>
+</head>
+<body class="min-h-screen">
+<div class="max-w-4xl mx-auto px-4 py-8">
+
+  <!-- Header -->
+  <div class="flex items-center gap-4 mb-6">
+    <a href="/panel" class="text-gray-500 hover:text-white text-sm">← Panel</a>
+    <h1 class="text-xl font-bold text-white">💵 Retiros de caja</h1>
+  </div>
+
+  <!-- Dos columnas -->
+  <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
+
+    <!-- CÓDIGOS -->
+    <div class="bg-gray-900 border border-gray-800 rounded-2xl p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="font-bold text-white">🔑 Códigos de autorización</h2>
+        <button onclick="generarCodigos()" id="btn-generar"
+          class="bg-neon text-black font-bold text-sm px-4 py-2 rounded-lg hover:bg-yellow-300 transition">
+          Generar 10 nuevos
+        </button>
+      </div>
+      <p class="text-gray-500 text-xs mb-4">Cada código es de un solo uso. Al generarlos te llegan por WhatsApp.</p>
+      <div id="lista-codigos" class="space-y-2">
+        <p class="text-gray-600 text-sm text-center py-6">Cargando...</p>
+      </div>
+    </div>
+
+    <!-- HISTORIAL -->
+    <div class="bg-gray-900 border border-gray-800 rounded-2xl p-5">
+      <div class="flex items-center justify-between mb-4">
+        <h2 class="font-bold text-white">📋 Historial de retiros</h2>
+        <button onclick="cargarHistorial()" class="text-gray-500 hover:text-white text-xs">🔄</button>
+      </div>
+      <div id="lista-retiros" class="space-y-2 max-h-[500px] overflow-y-auto">
+        <p class="text-gray-600 text-sm text-center py-6">Cargando...</p>
+      </div>
+      <div id="total-retiros" class="mt-3 pt-3 border-t border-gray-800 text-right text-xs text-gray-500"></div>
+    </div>
+
+  </div>
+</div>
+
+<script>
+var API = '';
+
+function fmt(str) {
+  if(!str) return '—';
+  var d = new Date(str);
+  return d.toLocaleDateString('es-AR',{day:'2-digit',month:'2-digit'})
+       + ' ' + d.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'});
+}
+function peso(n) {
+  return '$ '+parseFloat(n||0).toLocaleString('es-AR',{minimumFractionDigits:0,maximumFractionDigits:0});
+}
+
+async function generarCodigos() {
+  var btn = document.getElementById('btn-generar');
+  btn.disabled=true; btn.textContent='Generando...';
+  try {
+    var r = await fetch(API+'/api/retiros/generar_codigos?cantidad=10', {method:'POST'});
+    var data = await r.json();
+    if(!r.ok) throw new Error(data.detail||'Error');
+    await cargarCodigos();
+    btn.textContent='✓ Enviados por WSP';
+    setTimeout(function(){ btn.textContent='Generar 10 nuevos'; btn.disabled=false; }, 3000);
+  } catch(e) {
+    alert('Error: '+e.message);
+    btn.disabled=false; btn.textContent='Generar 10 nuevos';
+  }
+}
+
+async function cargarCodigos() {
+  var el = document.getElementById('lista-codigos');
+  try {
+    var rows = await fetch(API+'/api/retiros/codigos').then(function(r){return r.json();});
+    if(!rows||!rows.length){
+      el.innerHTML='<p class="text-gray-600 text-sm text-center py-4">No hay códigos generados.</p>'; return;
+    }
+    var disponibles = rows.filter(function(r){return !r.usado;});
+    var usados = rows.filter(function(r){return r.usado;});
+    var html = '';
+    if(disponibles.length){
+      html += '<p class="text-xs text-gray-500 font-bold mb-2">Disponibles ('+disponibles.length+')</p>';
+      html += disponibles.map(function(c){
+        return '<div class="cod-disponible rounded-lg px-3 py-2 flex items-center justify-between">'
+          +'<span class="font-mono font-bold text-lg tracking-widest">'+c.codigo+'</span>'
+          +'<span class="text-xs text-gray-500">'+fmt(c.creado)+'</span>'
+          +'</div>';
+      }).join('');
+    }
+    if(usados.length){
+      html += '<p class="text-xs text-gray-500 font-bold mt-4 mb-2">Usados ('+usados.length+')</p>';
+      html += usados.slice(0,20).map(function(c){
+        return '<div class="cod-usado rounded-lg px-3 py-2 flex items-center justify-between">'
+          +'<span class="font-mono text-sm tracking-widest">'+c.codigo+'</span>'
+          +'<span class="text-xs">'+fmt(c.usado_en)+' · '+(c.usado_por_nombre||'?')+'</span>'
+          +'</div>';
+      }).join('');
+    }
+    el.innerHTML = html;
+  } catch(e) {
+    el.innerHTML='<p class="text-red-400 text-sm text-center py-4">Error al cargar.</p>';
+  }
+}
+
+async function cargarHistorial() {
+  var el = document.getElementById('lista-retiros');
+  var totEl = document.getElementById('total-retiros');
+  try {
+    var rows = await fetch(API+'/api/retiros/historial?limite=100').then(function(r){return r.json();});
+    if(!rows||!rows.length){
+      el.innerHTML='<p class="text-gray-600 text-sm text-center py-6">Sin retiros registrados.</p>';
+      totEl.textContent=''; return;
+    }
+    var total = rows.reduce(function(s,r){return s+parseFloat(r.monto||0);},0);
+    el.innerHTML = rows.map(function(r){
+      return '<div class="bg-gray-800/50 border border-gray-700 rounded-xl px-3 py-2.5">'
+        +'<div class="flex items-center justify-between">'
+        +'<span class="text-yellow-400 font-bold">'+peso(r.monto)+'</span>'
+        +'<span class="text-gray-500 text-xs">'+fmt(r.fecha)+'</span>'
+        +'</div>'
+        +'<div class="flex items-center justify-between mt-1">'
+        +'<span class="text-gray-300 text-xs">'+(r.nombre_empleado||'?')+'</span>'
+        +'<span class="font-mono text-xs text-gray-600">'+r.codigo_usado+'</span>'
+        +'</div>'
+        +(r.motivo?'<p class="text-gray-500 text-xs mt-1">'+escHtml(r.motivo)+'</p>':'')
+        +'</div>';
+    }).join('');
+    totEl.textContent = 'Total: '+peso(total)+' en '+rows.length+' retiro'+(rows.length!==1?'s':'');
+  } catch(e) {
+    el.innerHTML='<p class="text-red-400 text-sm text-center py-4">Error al cargar.</p>';
+  }
+}
+
+function escHtml(s){ return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+
+cargarCodigos();
+cargarHistorial();
+</script>
+</body>
+</html>

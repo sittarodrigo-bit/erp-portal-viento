@@ -113,9 +113,53 @@
         <div class="flex gap-2">
             <button onclick="abrirListadoVentas()" class="border border-gray-700 text-gray-300 hover:text-white px-4 py-1.5 rounded-lg text-xs">🧾 Ventas</button>
             <button onclick="abrirReporte()" class="border border-gray-700 text-gray-300 hover:text-white px-4 py-1.5 rounded-lg text-xs">📊 Reporte del día</button>
+            <button onclick="abrirModalRetiro()" class="border border-yellow-700 text-yellow-400 hover:text-yellow-300 font-bold px-4 py-1.5 rounded-lg text-xs">💵 Retiro</button>
             <button onclick="abrirModalCierre()" class="bg-red-800 hover:bg-red-700 text-white font-bold px-4 py-1.5 rounded-lg text-xs">🔒 Cerrar Caja</button>
         </div>
     </footer>
+
+    <!-- MODAL RETIRO PARCIAL -->
+    <div id="modal-retiro" class="modal-oculto fixed inset-0 bg-black/80 items-center justify-center z-50">
+        <div class="bg-gray-900 border border-yellow-800 rounded-2xl p-6 w-[380px] shadow-2xl">
+            <div class="flex justify-between items-center mb-4">
+                <h3 class="text-lg font-bold text-yellow-400">💵 Retiro parcial de caja</h3>
+                <button onclick="cerrarModalRetiro()" class="text-gray-500 hover:text-white text-2xl leading-none">×</button>
+            </div>
+            <div id="retiro-paso1">
+                <label class="block text-xs text-gray-500 font-bold mb-1">Monto a retirar ($)</label>
+                <input type="number" id="retiro-monto" min="1" step="0.01"
+                    class="w-full bg-black border border-yellow-700 text-white rounded-lg p-3 mb-3 font-bold text-2xl text-center"
+                    placeholder="0">
+                <label class="block text-xs text-gray-500 font-bold mb-1">Motivo del retiro</label>
+                <input type="text" id="retiro-motivo" maxlength="120"
+                    class="w-full bg-black border border-gray-700 text-white rounded-lg p-3 mb-4 text-sm"
+                    placeholder="Ej: compra de insumos, pago proveedor...">
+                <button onclick="retiroPaso2()" class="w-full bg-yellow-600 hover:bg-yellow-500 text-black font-bold py-3 rounded-xl">Continuar →</button>
+            </div>
+            <div id="retiro-paso2" class="hidden">
+                <div class="bg-black rounded-xl p-4 mb-4 text-center">
+                    <p class="text-gray-500 text-xs mb-1">Retiro solicitado</p>
+                    <p id="retiro-resumen-monto" class="text-yellow-400 font-bold text-3xl">$ 0</p>
+                    <p id="retiro-resumen-motivo" class="text-gray-400 text-sm mt-1"></p>
+                </div>
+                <p class="text-gray-400 text-sm text-center mb-3">Ingresá el código de autorización que te dio el administrador:</p>
+                <input type="text" id="retiro-codigo" maxlength="6"
+                    class="w-full bg-black border border-yellow-700 text-white rounded-lg p-3 mb-4 font-bold text-3xl text-center tracking-[0.4em] uppercase"
+                    placeholder="XXXXXX" oninput="this.value=this.value.toUpperCase()">
+                <p id="retiro-error" class="text-red-400 text-sm text-center mb-3 hidden"></p>
+                <div class="flex gap-3">
+                    <button onclick="retiroPaso1()" class="flex-1 border border-gray-700 text-gray-400 hover:text-white py-3 rounded-xl font-bold text-sm">← Volver</button>
+                    <button onclick="confirmarRetiro()" id="btn-confirmar-retiro" class="flex-1 bg-yellow-600 hover:bg-yellow-500 text-black font-bold py-3 rounded-xl">Confirmar</button>
+                </div>
+            </div>
+            <div id="retiro-paso3" class="hidden text-center py-4">
+                <div class="text-5xl mb-3">✅</div>
+                <p class="text-green-400 font-bold text-lg">Retiro registrado</p>
+                <p id="retiro-ok-txt" class="text-gray-400 text-sm mt-2"></p>
+                <button onclick="cerrarModalRetiro()" class="mt-5 w-full bg-gray-800 hover:bg-gray-700 text-white font-bold py-3 rounded-xl">Cerrar</button>
+            </div>
+        </div>
+    </div>
 
     <!-- MODAL COBRO -->
     <div id="modal-cobro" class="modal-oculto fixed inset-0 bg-black/80 items-center justify-center z-50">
@@ -2100,6 +2144,76 @@
 
         function cerrarModales() {
             document.querySelectorAll('.modal-visible').forEach(function(m){ m.classList.replace('modal-visible','modal-oculto'); });
+        }
+
+        // ── RETIRO PARCIAL DE CAJA ──
+        function abrirModalRetiro() {
+            if(!cajaActual || !cajaActual.id){ alert('No hay caja abierta.'); return; }
+            retiroPaso1();
+            document.getElementById('retiro-monto').value='';
+            document.getElementById('retiro-motivo').value='';
+            document.getElementById('retiro-codigo').value='';
+            document.getElementById('retiro-error').classList.add('hidden');
+            document.getElementById('modal-retiro').classList.replace('modal-oculto','modal-visible');
+            document.getElementById('retiro-monto').focus();
+        }
+        function cerrarModalRetiro() {
+            document.getElementById('modal-retiro').classList.replace('modal-visible','modal-oculto');
+        }
+        function retiroPaso1() {
+            document.getElementById('retiro-paso1').classList.remove('hidden');
+            document.getElementById('retiro-paso2').classList.add('hidden');
+            document.getElementById('retiro-paso3').classList.add('hidden');
+        }
+        function retiroPaso2() {
+            var monto = parseFloat(document.getElementById('retiro-monto').value);
+            if(!monto || monto <= 0){ alert('Ingresá un monto válido.'); return; }
+            var motivo = document.getElementById('retiro-motivo').value.trim();
+            if(!motivo){ alert('Ingresá el motivo del retiro.'); return; }
+            document.getElementById('retiro-resumen-monto').textContent = '$ '+monto.toLocaleString('es-AR');
+            document.getElementById('retiro-resumen-motivo').textContent = motivo;
+            document.getElementById('retiro-codigo').value='';
+            document.getElementById('retiro-error').classList.add('hidden');
+            document.getElementById('retiro-paso1').classList.add('hidden');
+            document.getElementById('retiro-paso2').classList.remove('hidden');
+            document.getElementById('retiro-paso3').classList.add('hidden');
+            document.getElementById('retiro-codigo').focus();
+        }
+        async function confirmarRetiro() {
+            var monto  = parseFloat(document.getElementById('retiro-monto').value);
+            var motivo = document.getElementById('retiro-motivo').value.trim();
+            var codigo = document.getElementById('retiro-codigo').value.trim().toUpperCase();
+            var errEl  = document.getElementById('retiro-error');
+            var btn    = document.getElementById('btn-confirmar-retiro');
+            if(!codigo || codigo.length < 4){ errEl.textContent='Ingresá el código.'; errEl.classList.remove('hidden'); return; }
+            btn.disabled=true; btn.textContent='Verificando...';
+            errEl.classList.add('hidden');
+            try {
+                var r = await fetch(API+'/api/retiros/registrar', {
+                    method:'POST',
+                    headers:{'Content-Type':'application/json'},
+                    body: JSON.stringify({
+                        id_caja: cajaActual.id,
+                        id_local: localActual ? localActual.id : null,
+                        id_empleado: posUsuario ? posUsuario.id_empleado : null,
+                        nombre_empleado: posUsuario ? (posUsuario.nombre+' '+(posUsuario.apellido||'')) : null,
+                        monto: monto,
+                        motivo: motivo,
+                        codigo: codigo
+                    })
+                });
+                var data = await r.json();
+                if(!r.ok){ throw new Error(data.detail||'Error'); }
+                document.getElementById('retiro-paso2').classList.add('hidden');
+                document.getElementById('retiro-paso3').classList.remove('hidden');
+                document.getElementById('retiro-ok-txt').textContent =
+                    '$ '+monto.toLocaleString('es-AR')+' · '+motivo;
+            } catch(e) {
+                errEl.textContent = e.message || 'Código incorrecto o ya utilizado.';
+                errEl.classList.remove('hidden');
+            } finally {
+                btn.disabled=false; btn.textContent='Confirmar';
+            }
         }
 
         // ── PLANILLA HORARIA (POS) ──
