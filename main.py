@@ -159,6 +159,18 @@ def _migrar_bd():
             ALTER TABLE distribuidores
             ADD COLUMN IF NOT EXISTS envio_gratis_promo BOOLEAN DEFAULT false
         """)
+        # Tabla de log de mensajes WSP enviados
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS wsp_log (
+                id SERIAL PRIMARY KEY,
+                fecha TIMESTAMPTZ DEFAULT NOW(),
+                numero TEXT,
+                mensaje TEXT,
+                tipo TEXT DEFAULT 'alerta',
+                ok BOOLEAN DEFAULT true,
+                error TEXT
+            )
+        """)
         conn.commit()
         liberar_conexion(conn)
     except Exception as e:
@@ -170,15 +182,33 @@ _WSP_URL = os.environ.get("WSP_URL", "")
 _WSP_KEY = os.environ.get("WSP_API_KEY", "")
 _WSP_ALERTA_NUMERO = os.environ.get("WSP_ALERTA_NUMERO", "2612074435")
 
+def _log_wsp(numero, mensaje, tipo='alerta', ok=True, error=None):
+    """Guarda un mensaje WSP en wsp_log. Silencioso."""
+    try:
+        c = obtener_conexion()
+        try:
+            cur = c.cursor()
+            cur.execute(
+                "INSERT INTO wsp_log (numero, mensaje, tipo, ok, error) VALUES (%s,%s,%s,%s,%s)",
+                (numero, mensaje[:2000] if mensaje else None, tipo, ok, error[:500] if error else None)
+            )
+            c.commit()
+        except Exception:
+            c.rollback()
+        finally:
+            liberar_conexion(c)
+    except Exception:
+        pass
+
 def _notificar_wsp(titulo, detalle=None):
     """Envía WhatsApp de alerta al número configurado. Silencioso ante cualquier error."""
     if not _WSP_URL or not _WSP_KEY or not _WSP_ALERTA_NUMERO:
         return
+    import urllib.request, json as _json_wsp
+    msg = "🔔 *Portal del Viento ERP*\n\n" + titulo
+    if detalle:
+        msg += "\n" + detalle
     try:
-        import urllib.request, json as _json_wsp
-        msg = "🔔 *Portal del Viento ERP*\n\n" + titulo
-        if detalle:
-            msg += "\n" + detalle
         payload = _json_wsp.dumps({"numero": _WSP_ALERTA_NUMERO, "mensaje": msg}).encode()
         req = urllib.request.Request(
             _WSP_URL.rstrip("/") + "/enviar",
@@ -187,8 +217,9 @@ def _notificar_wsp(titulo, detalle=None):
             method="POST"
         )
         urllib.request.urlopen(req, timeout=5)
-    except Exception:
-        pass
+        _log_wsp(_WSP_ALERTA_NUMERO, msg, tipo='alerta', ok=True)
+    except Exception as ex:
+        _log_wsp(_WSP_ALERTA_NUMERO, msg, tipo='alerta', ok=False, error=str(ex))
 
 def crear_notificacion(tipo, titulo, detalle=None):
     """Crea una notificación. No rompe si la tabla no existe (queda silencioso).
@@ -3654,7 +3685,9 @@ def despachar_desde_armado(id: str, data: DespacharDesdeArmado):
                         req = urllib.request.Request(wsp_url, data=payload,
                             headers={"Content-Type": "application/json", "x-api-key": _WSP_KEY}, method="POST")
                         urllib.request.urlopen(req, timeout=10)
+                        _log_wsp(tel, msg, tipo='despacho', ok=True)
                     except Exception as ex:
+                        _log_wsp(tel, msg, tipo='despacho', ok=False, error=str(ex))
                         print(f"[WSP despacho] Error: {ex}")
                 threading.Thread(target=_enviar, daemon=True).start()
                 wsp_resultado = "enviando"
@@ -5713,6 +5746,24 @@ def marcar_notificaciones_leidas():
         except Exception:
             conn.rollback()
         return {"status": "ok"}
+    finally:
+        liberar_conexion(conn)
+
+@app.get("/api/wsp_log")
+def listar_wsp_log(limite: int = 100, tipo: Optional[str] = None):
+    """Historial de mensajes WhatsApp enviados desde el sistema."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        filtro = "WHERE tipo=%s" if tipo else ""
+        params = [tipo] if tipo else []
+        cur.execute(
+            f"SELECT id, fecha::text, numero, mensaje, tipo, ok, error FROM wsp_log {filtro} ORDER BY id DESC LIMIT %s",
+            params + [limite]
+        )
+        return fetchall_dict(cur)
+    except Exception:
+        return []
     finally:
         liberar_conexion(conn)
 
@@ -10441,6 +10492,10 @@ def route_proveedores2():
 @app.get("/campanas-wsp")
 def route_campanas_wsp():
     return serve_html("campanas_wsp.html")
+
+@app.get("/wsp-log")
+def route_wsp_log():
+    return serve_html("wsp_log.html")
 
 @app.get("/proveedores")
 def route_proveedores():
