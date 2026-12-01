@@ -2174,7 +2174,7 @@
             retiroTicketData = null;
             // Cargar TODOS los cierres pendientes (todos los locales)
             try {
-                var resp = await fetch(API+'/api/pos/cierres_pendientes').then(function(r){return r.json();});
+                var resp = await fetch(API_URL+'/pos/cierres_pendientes').then(function(r){return r.json();});
                 retiroCierres = resp.cierres || [];
             } catch(e) { retiroCierres = []; }
             renderizarOrigenes();
@@ -2283,7 +2283,7 @@
                     origen: retiroOrigenSel,
                     id_cierre_origen: retiroIdCierre || null
                 };
-                var r = await fetch(API+'/api/retiros/registrar', {
+                var r = await fetch(API_URL+'/retiros/registrar', {
                     method:'POST', headers:{'Content-Type':'application/json'},
                     body: JSON.stringify(payload)
                 });
