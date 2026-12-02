@@ -706,7 +706,8 @@
             var cont = document.getElementById('lista-cierres-pend');
             cont.innerHTML = lista.map(function(c){
                 return '<div class="bg-black border border-gray-800 rounded-lg p-3 mb-2">' +
-                    '<div class="flex justify-between"><span class="text-white font-bold text-sm">Caja #' + c.id + ' · ' + (c.nombre_local||'') + '</span><span class="text-neon font-bold">$ ' + (parseFloat(c.total_efectivo)||0).toLocaleString('es-AR') + '</span></div>' +
+                    '<div class="flex justify-between"><span class="text-white font-bold text-sm">Caja #' + c.id + ' · ' + (c.nombre_local||'') + '</span><span class="text-neon font-bold">$ ' + (parseFloat(c.saldo_disponible != null ? c.saldo_disponible : c.monto_cierre)||0).toLocaleString('es-AR') + '</span></div>' +
+                    ((parseFloat(c.saldo_disponible)||0) < (parseFloat(c.monto_cierre)||0) ? '<p class="text-yellow-500 text-xs">Saldo luego de retiros parciales (contado al cierre: $ ' + (parseFloat(c.monto_cierre)||0).toLocaleString('es-AR') + ')</p>' : '') +
                     '<p class="text-gray-500 text-xs">' + (c.nombre_responsable||'') + ' · ' + (c.fecha_cierre||'').replace('T',' ').substring(0,16) + '</p>' +
                     '<div class="flex gap-2 mt-2">' +
                     '<input type="text" id="retira-' + c.id + '" placeholder="Nombre de quien retira" class="flex-1 bg-gray-900 border border-gray-700 text-white rounded p-2 text-sm">' +
@@ -1312,10 +1313,12 @@
             var r = rep.resumen || {};
             var apertura = parseFloat(cajaActual.monto_apertura || 0);
             var efectivo = parseFloat(r.efectivo || 0);
-            var esperadoEfectivo = apertura + efectivo;
+            var retiros = parseFloat(r.retiros || 0);
+            var esperadoEfectivo = apertura + efectivo - retiros;
             document.getElementById('cierre-resumen').innerHTML =
                 filaResumen('Monto de apertura', apertura) +
                 filaResumen('Ventas en efectivo', efectivo) +
+                (retiros > 0 ? filaResumen('Retiros parciales', -retiros) : '') +
                 filaResumen('Efectivo esperado en caja', esperadoEfectivo, true) +
                 filaResumen('Tarjeta', parseFloat(r.tarjeta||0)) +
                 filaResumen('Transferencia', parseFloat(r.transferencia||0)) +
@@ -1378,7 +1381,8 @@
             var ef = parseFloat(t.efectivo||0), ta = parseFloat(t.tarjeta||0), tr = parseFloat(t.transferencia||0), qr = parseFloat(t.qr||0);
             var totalVendido = ef + ta + tr + qr;
             var ap = parseFloat(caja.apertura||0);
-            var esperadoEfectivo = ap + ef;
+            var ret = parseFloat(t.retiros||0);
+            var esperadoEfectivo = ap + ef - ret;
             var dif = contado - esperadoEfectivo;
             function $(n){ return '$ ' + (parseFloat(n)||0).toLocaleString('es-AR'); }
             var html = '<html><head><title>Cierre de Caja</title><style>' +
@@ -1400,6 +1404,7 @@
                 '<hr>' +
                 '<div class="r"><span>Apertura:</span><span>' + $(ap) + '</span></div>' +
                 '<div class="r"><span>Efectivo ventas:</span><span>' + $(ef) + '</span></div>' +
+                (ret > 0 ? '<div class="r"><span>Retiros parciales:</span><span>-' + $(ret) + '</span></div>' : '') +
                 '<div class="r"><span>Tarjeta:</span><span>' + $(ta) + '</span></div>' +
                 '<div class="r"><span>Transferencia:</span><span>' + $(tr) + '</span></div>' +
                 '<div class="r"><span>QR:</span><span>' + $(qr) + '</span></div>' +
@@ -2294,6 +2299,7 @@
                     txt += '\nSaldo restante en cierre: $ '+parseFloat(retiroTicketData.saldo_restante).toLocaleString('es-AR');
                 }
                 document.getElementById('retiro-ok-txt').textContent = txt;
+                try { actualizarContadorCierres(); } catch(_e) {}
             } catch(e) {
                 errEl.textContent = e.message || 'Código incorrecto o ya utilizado.';
                 errEl.classList.remove('hidden');

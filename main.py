@@ -6501,8 +6501,11 @@ def pos_estado_caja(id_local: int):
                    COALESCE(SUM(total),0) as total, COUNT(*) as tickets
             FROM pos_ventas WHERE id_caja=%s
         """, (caja['id'],))
-        resumen = cur.fetchone()
-        return {"caja_abierta": True, **dict(caja), **dict(resumen)}
+        resumen = dict(cur.fetchone())
+        retiros = _total_retiros_caja(cur, caja['id'])
+        resumen['retiros'] = retiros
+        resumen['efectivo_en_caja'] = round(float(caja.get('monto_apertura') or 0) + float(resumen['efectivo'] or 0) - retiros, 2)
+        return {"caja_abierta": True, **dict(caja), **resumen}
     finally:
         liberar_conexion(conn)
 
@@ -6573,8 +6576,9 @@ def pos_cerrar_caja(id_caja: int, data: PosCerrarCaja):
                 total_efectivo=%s, total_tarjeta=%s, total_transferencia=%s, total_qr=%s, observaciones=%s
             WHERE id=%s
         """, (data.monto_cierre, t['efectivo'], t['tarjeta'], t['transferencia'], t['qr'], data.observaciones, id_caja))
+        retiros = _total_retiros_caja(cur, id_caja)
         conn.commit()
-        return {"status": "ok", **dict(t)}
+        return {"status": "ok", **dict(t), "retiros": retiros}
     except HTTPException:
         raise
     except Exception as e:
@@ -6597,7 +6601,8 @@ def cerrar_caja_admin(id_caja: int):
         if caja['estado'] == 'cerrada':
             return {"status": "ya_cerrada"}
         t = _totales_por_metodo_caja(cur, id_caja)
-        esperado = float(caja['monto_apertura'] or 0) + float(t['efectivo'] or 0)
+        retiros = _total_retiros_caja(cur, id_caja)
+        esperado = float(caja['monto_apertura'] or 0) + float(t['efectivo'] or 0) - retiros
         cur.execute("""
             UPDATE pos_cajas SET estado='cerrada', fecha_cierre=NOW(), monto_cierre=%s,
                 total_efectivo=%s, total_tarjeta=%s, total_transferencia=%s, total_qr=%s,
@@ -6680,6 +6685,21 @@ def corregir_metodo_pago_venta(id_venta: int, data: dict = Body(...)):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         liberar_conexion(conn)
+
+def _total_retiros_caja(cur, id_caja):
+    """Suma de retiros parciales hechos desde la caja mientras estaba ABIERTA.
+    (Los retiros desde cierres anteriores descuentan saldo_retiro del cierre, no de esta caja)."""
+    try:
+        cur.execute("SAVEPOINT sp_ret")
+        cur.execute("""SELECT COALESCE(SUM(monto),0) AS total FROM retiros_caja
+                       WHERE id_caja=%s AND COALESCE(origen,'caja_abierta')='caja_abierta'""", (id_caja,))
+        r = cur.fetchone()
+        cur.execute("RELEASE SAVEPOINT sp_ret")
+        v = r['total'] if isinstance(r, dict) else r[0]
+        return float(v or 0)
+    except Exception:
+        cur.execute("ROLLBACK TO SAVEPOINT sp_ret")
+        return 0.0
 
 def _totales_por_metodo_caja(cur, id_caja):
     """Devuelve dict con efectivo/tarjeta/transferencia/qr de una caja.
@@ -7060,7 +7080,8 @@ def pos_reporte_caja(id_caja: int):
         cur.execute("SELECT COALESCE(SUM(total),0) as total, COUNT(*) as tickets FROM pos_ventas WHERE id_caja=%s", (id_caja,))
         tot = cur.fetchone()
         resumen = {"efectivo": t['efectivo'], "tarjeta": t['tarjeta'], "transferencia": t['transferencia'],
-                   "qr": t['qr'], "total": tot['total'], "tickets": tot['tickets']}
+                   "qr": t['qr'], "total": tot['total'], "tickets": tot['tickets'],
+                   "retiros": _total_retiros_caja(cur, id_caja)}
         cur.execute("""
             SELECT d.nombre_producto, SUM(d.cantidad) as unidades, SUM(d.cantidad*d.precio_unitario) as total
             FROM pos_detalle_ventas d JOIN pos_ventas v ON d.id_venta=v.id
@@ -9925,7 +9946,9 @@ def locales_cierres_caja(id_local: int, desde: Optional[str] = None, hasta: Opti
             ef = float(c['total_efectivo'] or 0)
             ap = float(c['monto_apertura'] or 0)
             contado = float(c['monto_cierre'] or 0)
-            esperado_efectivo = ap + ef
+            ret = _total_retiros_caja(cur, c['id'])
+            c['retiros'] = ret
+            esperado_efectivo = ap + ef - ret
             c['esperado_efectivo'] = esperado_efectivo
             c['diferencia'] = round(contado - esperado_efectivo, 2)  # + sobra / - falta
             c['total_vendido'] = round(ef + float(c['total_tarjeta'] or 0) + float(c['total_transferencia'] or 0) + float(c['total_qr'] or 0), 2)
@@ -9959,7 +9982,7 @@ def marcar_cierre_retirado(id_caja: int, data: RetiroCierre):
     try:
         cur = conn.cursor()
         try:
-            cur.execute("UPDATE pos_cajas SET retirado=true, retirado_por=%s, fecha_retiro=NOW() WHERE id=%s",
+            cur.execute("UPDATE pos_cajas SET retirado=true, retirado_por=%s, fecha_retiro=NOW(), saldo_retiro=0 WHERE id=%s",
                         (data.retirado_por or None, id_caja))
             conn.commit()
             return {"status": "ok"}
@@ -9984,11 +10007,12 @@ def cierres_pendientes_retiro(id_local: Optional[int] = None):
                                   COALESCE(total_efectivo,0) AS total_efectivo,
                                   COALESCE(saldo_retiro, monto_cierre, 0) AS saldo_disponible
                            FROM pos_cajas
-                           WHERE estado='cerrada' AND COALESCE(retirado,false)=false {filtro}
+                           WHERE estado='cerrada' AND COALESCE(retirado,false)=false
+                             AND COALESCE(saldo_retiro, monto_cierre, 0) > 0 {filtro}
                            ORDER BY fecha_cierre DESC""", params)
             lista = fetchall_dict(cur)
             total_efectivo = sum(float(c.get('total_efectivo') or 0) for c in lista)
-            total_general = sum(float(c.get('monto_cierre') or 0) for c in lista)
+            total_general = sum(float(c.get('saldo_disponible') or 0) for c in lista)
             return {
                 "cantidad": len(lista),
                 "cierres": lista,
@@ -10128,6 +10152,14 @@ def registrar_retiro_parcial(data: RetiroParcialData):
             if caja['estado'] != 'abierta':
                 raise HTTPException(status_code=400, detail="La caja no está abierta.")
             id_local_real = id_local_real or caja['id_local']
+            # Efectivo disponible = apertura + ventas en efectivo - retiros ya hechos
+            cur.execute("SELECT COALESCE(monto_apertura,0) AS ap FROM pos_cajas WHERE id=%s", (data.id_caja,))
+            ap = float(cur.fetchone()['ap'] or 0)
+            ef = float(_totales_por_metodo_caja(cur, data.id_caja)['efectivo'] or 0)
+            disponible = round(ap + ef - _total_retiros_caja(cur, data.id_caja), 2)
+            if data.monto > disponible + 0.5:
+                raise HTTPException(status_code=400,
+                    detail=f"Monto supera el efectivo disponible en caja ($ {disponible:,.0f}).".replace(",","."))
 
         # 3. Registrar retiro
         cur.execute("""INSERT INTO retiros_caja
@@ -10148,6 +10180,15 @@ def registrar_retiro_parcial(data: RetiroParcialData):
         if data.origen == 'cierre_anterior' and saldo_nuevo is not None:
             cur.execute("UPDATE pos_cajas SET saldo_retiro=%s WHERE id=%s",
                         (saldo_nuevo, data.id_cierre_origen))
+            # Si se retiró todo el saldo, el cierre queda como retirado
+            if saldo_nuevo <= 0:
+                cur.execute("SAVEPOINT sp_rt")
+                try:
+                    cur.execute("""UPDATE pos_cajas SET retirado=true, retirado_por=%s, fecha_retiro=NOW()
+                                   WHERE id=%s""", (data.nombre_empleado, data.id_cierre_origen))
+                    cur.execute("RELEASE SAVEPOINT sp_rt")
+                except Exception:
+                    cur.execute("ROLLBACK TO SAVEPOINT sp_rt")
 
         conn.commit()
 

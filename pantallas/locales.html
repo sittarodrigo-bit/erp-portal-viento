@@ -292,7 +292,7 @@
                             <input type="date" id="cie-hasta" class="bg-gray-900 border border-gray-700 text-white rounded p-2 text-sm">
                         </div>
                         <button onclick="cargarCierres()" class="bg-neon text-black font-bold px-4 py-2 rounded-lg text-sm hover:bg-yellow-300">Filtrar</button>
-                        <p class="text-gray-500 text-xs flex-1 text-right">La diferencia compara el efectivo contado al cierre contra lo esperado (apertura + ventas en efectivo).</p>
+                        <p class="text-gray-500 text-xs flex-1 text-right">La diferencia compara el efectivo contado al cierre contra lo esperado (apertura + ventas en efectivo − retiros parciales).</p>
                     </div>
                     <div id="lista-cierres" class="space-y-3">
                         <p class="text-gray-500 text-center py-8">Cargando cierres...</p>
@@ -909,7 +909,7 @@
                                 <div class="bg-gray-900 rounded-lg p-2"><p class="text-gray-500 text-xs">📱 QR</p><p class="text-white font-bold">$ ${parseFloat(c.total_qr||0).toLocaleString('es-AR')}</p></div>
                             </div>
                             <div class="flex flex-wrap justify-between items-center gap-2 text-sm border-t border-gray-800 pt-3">
-                                <span class="text-gray-400">Apertura: $ ${parseFloat(c.monto_apertura||0).toLocaleString('es-AR')} · Contado al cierre: $ ${parseFloat(c.monto_cierre||0).toLocaleString('es-AR')}</span>
+                                <span class="text-gray-400">Apertura: $ ${parseFloat(c.monto_apertura||0).toLocaleString('es-AR')}${parseFloat(c.retiros||0) > 0 ? ' · Retiros: -$ ' + parseFloat(c.retiros).toLocaleString('es-AR') : ''} · Contado al cierre: $ ${parseFloat(c.monto_cierre||0).toLocaleString('es-AR')}</span>
                                 ${difHtml}
                             </div>
                             ${c.observaciones ? `<p class="text-gray-500 text-xs italic mt-2">📝 ${c.observaciones}</p>` : ''}
