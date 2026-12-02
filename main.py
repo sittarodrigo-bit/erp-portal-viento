@@ -8124,7 +8124,7 @@ def locales_resumen():
                 responsable = caja['nombre_responsable']
                 cur.execute("SELECT COALESCE(SUM(CASE WHEN metodo_pago='Efectivo' THEN total ELSE 0 END),0) AS ef FROM pos_ventas WHERE id_caja=%s", (id_caja,))
                 ef = cur.fetchone()['ef']
-                efectivo_en_caja = float(caja['monto_apertura'] or 0) + float(ef or 0)
+                efectivo_en_caja = round(float(caja['monto_apertura'] or 0) + float(ef or 0) - _total_retiros_caja(cur, id_caja), 2)
             # Ventas de hoy
             cur.execute("""SELECT COALESCE(SUM(total),0) AS total, COUNT(*) AS tickets
                            FROM pos_ventas WHERE id_local=%s AND fecha::date = CURRENT_DATE""", (lid,))
