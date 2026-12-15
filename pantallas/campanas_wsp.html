@@ -240,6 +240,7 @@ async function cargarNumerosContactados() {
 }
 var imagenBase64 = null;
 var intervalStatus = null;
+var estadoWsp = 'desconectado'; // estado de conexión del servicio WhatsApp (lo actualiza mostrarEstado)
 
 // ── Imagen ──────────────────────────────────────────────────────
 function cargarImagen(input) {
@@ -404,6 +405,7 @@ async function verificarStatus() {
     }
 }
 function mostrarEstado(est, data) {
+    estadoWsp = est;
     const dot = document.getElementById('estado-dot');
     const txt = document.getElementById('estado-texto');
     const btnC = document.getElementById('btn-conectar');
@@ -606,18 +608,49 @@ function cambiarTab(tab) {
     renderLista();
 }
 
+// Normaliza un teléfono argentino a formato WhatsApp: 549 + característica + número (13 dígitos).
+// Devuelve null si no es válido. Misma lógica que el servicio WhatsApp.
+function normalizarNumeroAR(raw) {
+    var n = String(raw == null ? '' : raw).replace(/\D/g, '');
+    if (!n) return null;
+    n = n.replace(/^0+/, '');                       // 0 de discado / 00 internacional
+    if (n.indexOf('549') === 0) n = n.slice(3);      // ya viene con 549
+    else if (n.indexOf('54') === 0) n = n.slice(2);  // 54 sin el 9
+    n = n.replace(/^0+/, '');                       // 0 sobrante (ej: 54 0261...)
+    if (n.length === 11 && n[0] === '9') n = n.slice(1);
+    if (n.length === 12) {                           // sacar el "15" después de la característica
+        var largos = n.indexOf('11') === 0 ? [2] : [3, 4];
+        for (var i = 0; i < largos.length; i++) {
+            if (n.slice(largos[i], largos[i] + 2) === '15') {
+                n = n.slice(0, largos[i]) + n.slice(largos[i] + 2);
+                break;
+            }
+        }
+    }
+    if (!/^[1-3]\d{9}$/.test(n)) return null;       // 10 dígitos, característica que empieza con 1, 2 o 3
+    return '549' + n;
+}
+
 function agregarManual() {
     var txt = document.getElementById('txt-manual').value;
-    var nums = txt.split(/[\n,;]+/).map(n => n.trim()).filter(n => n.length > 5);
-    nums.forEach(n => {
+    var crudos = txt.split(/[\n,;]+/).map(n => n.trim()).filter(n => n.length > 0);
+    var invalidos = [];
+    crudos.forEach(raw => {
+        var n = normalizarNumeroAR(raw);
+        if (!n) { invalidos.push(raw); return; }
         var key = 'manual:' + n;
         if (!todosContactos.find(c => c.tipo==='manual' && c.numero===n)) {
             todosContactos.push({ tipo:'manual', id: n, nombre: n, numero: n });
         }
         seleccionados.add(key);
     });
-    document.getElementById('txt-manual').value = '';
+    // Los inválidos quedan en el cuadro para poder corregirlos
+    document.getElementById('txt-manual').value = invalidos.join('\n');
     actualizarCount();
+    if (invalidos.length) {
+        alert('Número inválido (no se agregó): \n' + invalidos.join('\n') +
+              '\n\nFormato esperado: característica + número, ej. 2615001234');
+    }
 }
 
 // ── Envío ───────────────────────────────────────────────────────
@@ -668,6 +701,7 @@ async function lanzarCampana() {
         document.getElementById('panel-log').classList.remove('hidden');
         var msgInicio = `✓ Campaña lanzada — ${data.encolados} mensajes en cola`;
         if (data.saltados > 0) msgInicio += ` <span class="text-yellow-400">(${data.saltados} omitidos: ya enviados)</span>`;
+        if (data.invalidos > 0) msgInicio += ` <span class="text-red-400">(${data.invalidos} con número inválido, no se enviaron)</span>`;
         document.getElementById('log-contenido').innerHTML = `<div class="text-green-400">${msgInicio}</div>`;
         document.getElementById('btn-detener').classList.remove('hidden');
 
@@ -746,7 +780,7 @@ function actualizarBadge() {
 }
 
 async function cargarMensajes() {
-    if (!WSP_URL || estado !== 'conectado') return;
+    if (!WSP_URL || estadoWsp !== 'conectado') return;
     try {
         var url = WSP_URL + '/mensajes';
         if (ultimaFechaMensaje) url += '?desde=' + encodeURIComponent(ultimaFechaMensaje);
@@ -782,7 +816,7 @@ async function cargarMensajes() {
 
 // Polling mensajes cada 15 segundos (en background)
 async function pollingMensajes() {
-    if (!WSP_URL || estado !== 'conectado') return;
+    if (!WSP_URL || estadoWsp !== 'conectado') return;
     try {
         var url = WSP_URL + '/mensajes' + (ultimaFechaMensaje ? '?desde=' + encodeURIComponent(ultimaFechaMensaje) : '');
         const r = await fetch(url, { headers: { 'x-api-key': WSP_KEY } });
