@@ -401,7 +401,7 @@
                 // Si hay IVA en BD lo usamos; si se acaba de marcar el checkbox recalculamos
                 var ivaActual = conIva ? (ivaEnBD > 0 ? ivaEnBD : Math.round(netoLista * 0.21 * 100) / 100) : 0;
                 var importe = netoLista + ivaActual;
-                tdImp.textContent = '$ ' + Math.round(importe).toLocaleString('es-AR');
+                tdImp.textContent = '$ ' + (Math.round(importe * 100) / 100).toLocaleString('es-AR', {minimumFractionDigits: 2, maximumFractionDigits: 2});
                 tdImp.className = 'px-3 py-2 font-bold text-sm ' + (conIva ? 'text-orange-300' : 'text-white');
             }
             tr.appendChild(tdImp);
@@ -1215,6 +1215,27 @@
             _generarComprobanteInterno(forzarIva);
         }
 
+        // ===== FÓRMULA ÚNICA de totales B2B (misma que totales_b2b.py en el servidor) =====
+        // lineas: [{cantidad, precio, dto}]  ->  bruto, descuentos por producto, subtotal, descuento de orden, neto, IVA 21% (si lleva), total.
+        // Se redondea a 2 decimales recién al final.
+        function calcularTotalesB2B(lineas, pctOrden, llevaIva) {
+            var bruto = 0, descProd = 0;
+            lineas.forEach(function(l) {
+                var b = (parseFloat(l.cantidad) || 0) * (parseFloat(l.precio) || 0);
+                bruto += b;
+                descProd += b * (parseFloat(l.dto) || 0) / 100;
+            });
+            var subtotalNeto = bruto - descProd;
+            var pct = parseFloat(pctOrden) || 0;
+            var descOrden = pct > 0 ? subtotalNeto * pct / 100 : 0;
+            var netoExacto = subtotalNeto - descOrden;
+            var r2 = function(n) { return Math.round(n * 100) / 100; };
+            var neto = r2(netoExacto);
+            var iva = llevaIva ? r2(netoExacto * 0.21) : 0;
+            return {bruto: r2(bruto), descProd: r2(descProd), subtotalNeto: r2(subtotalNeto), pct: pct,
+                    descOrden: r2(descOrden), neto: neto, iva: iva, total: r2(neto + iva)};
+        }
+
         function _generarComprobanteInterno(forzarIva) {
             var jsPDF = window.jspdf.jsPDF;
             var doc = new jsPDF();
@@ -1250,7 +1271,6 @@
                 return;
             }
 
-            var brutoTotal = 0, descProductoTotal = 0;
             var filas = itemsDespachados.map(function(i) {
                 var cant = hayArmado ? (parseInt(i.armado) || 0) : (parseInt(i.cantidad) || 0);
                 var precio = parseFloat(i.precio_unitario) || 0;
@@ -1258,8 +1278,6 @@
                 var bruto = cant * precio;
                 var montoDesc = bruto * descPct / 100;
                 var neto = bruto - montoDesc;
-                brutoTotal += bruto;
-                descProductoTotal += montoDesc;
                 var pedidoOrig = parseInt(i.cantidad) || 0;
                 var nombreProd = i.producto;
                 // Si se despachó menos de lo pedido, dejarlo asentado
@@ -1302,17 +1320,18 @@
 
             // ── Resumen de totales con desglose de descuentos ──
             var y = doc.lastAutoTable.finalY + 8;
-            var subtotalNeto = brutoTotal - descProductoTotal;
+            // Totales con la fórmula única (idéntica a la del listado y a la del servidor)
             var descOrdenPct = parseFloat(pedidoActual.descuento_porcentaje || 0);
-            var descOrdenMonto = descOrdenPct > 0 ? subtotalNeto * descOrdenPct / 100 : 0;
-            var netoFinal = subtotalNeto - descOrdenMonto;
-            // IVA: si el pedido tiene iva_aplicado en BD, se recalcula 21% sobre el neto
-            // para que sea consistente con lo efectivamente despachado.
-            // forzarIva (checkbox) solo aplica cuando no hay IVA en BD.
             var ivaEnBD = parseFloat(pedidoActual.iva_aplicado || 0);
-            var iva = (ivaEnBD > 0 || forzarIva) ? Math.round(netoFinal * 0.21 * 100) / 100 : 0;
-            var totalFinal = netoFinal + iva;
-            var ahorroTotal = descProductoTotal + descOrdenMonto;
+            var T = calcularTotalesB2B(
+                itemsDespachados.map(function(i) {
+                    return {cantidad: hayArmado ? (parseInt(i.armado) || 0) : (parseInt(i.cantidad) || 0),
+                            precio: i.precio_unitario, dto: i.descuento_porcentaje};
+                }),
+                descOrdenPct, (ivaEnBD > 0 || forzarIva));
+            var brutoTotal = T.bruto, descProductoTotal = T.descProd, subtotalNeto = T.subtotalNeto;
+            var descOrdenMonto = T.descOrden, netoFinal = T.neto, iva = T.iva, totalFinal = T.total;
+            var ahorroTotal = Math.round((descProductoTotal + descOrdenMonto) * 100) / 100;
 
             function linea(etiqueta, valor, negrita, color) {
                 doc.setFont('helvetica', negrita ? 'bold' : 'normal');

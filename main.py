@@ -1902,30 +1902,29 @@ def estado_cuenta_distribuidor(id_dist: int):
         #   luego el descuento general de la orden, y el IVA proporcional a ese neto.
         # Si no hay armado registrado, se toma el total del pedido (que ya viene con descuentos).
         for p in pedidos:
-            monto_real = None
+            neto_cobrable = None
+            lleva_iva = float(p.get('iva_aplicado') or 0) > 0
             try:
                 cur.execute("""
-                    SELECT COALESCE(SUM(pi.cantidad * dp.precio_unitario
-                                        * (1 - COALESCE(dp.descuento_porcentaje,0)/100.0)), 0) AS monto,
-                           COUNT(*) AS n
+                    SELECT pi.cantidad, dp.precio_unitario, COALESCE(dp.descuento_porcentaje,0) AS dto
                     FROM preparacion_items pi
                     JOIN detalle_pedidos_b2b dp ON dp.id_pedido = pi.id_pedido AND dp.id_producto = pi.id_producto
                     WHERE pi.id_pedido = %s
                 """, (p['id'],))
-                row = cur.fetchone()
-                if row and row['n'] and int(row['n']) > 0:
-                    monto_real = float(row['monto'] or 0)
-                    # Aplicar el descuento general de la orden sobre lo despachado
-                    pct = float(p.get('descuento_porcentaje') or 0)
-                    if pct > 0:
-                        monto_real = round(monto_real * (1 - pct/100), 2)
+                filas_arm = cur.fetchall()
+                if filas_arm:
+                    # Fórmula única (totales_b2b.py): lo armado, descuentos por producto + de orden, IVA sobre el neto
+                    t = calcular_totales_b2b([(r['cantidad'], r['precio_unitario'], r['dto']) for r in filas_arm],
+                                             float(p.get('descuento_porcentaje') or 0), lleva_iva)
+                    neto_cobrable = t['neto']
+                    iva = t['iva']
             except Exception:
                 conn.rollback()
-                monto_real = None
+                neto_cobrable = None
 
-            neto_cobrable = monto_real if monto_real is not None else float(p['total'] or 0)
-            # El IVA se recalcula sobre lo realmente despachado (si el pedido tiene IVA aplicado)
-            iva = round(neto_cobrable * 0.21, 2) if float(p.get('iva_aplicado') or 0) > 0 else 0.0
+            if neto_cobrable is None:
+                neto_cobrable = float(p['total'] or 0)
+                iva = round(neto_cobrable * IVA_B2B, 2) if lleva_iva else 0.0
             p['total_pedido'] = float(p['total'] or 0) + float(p.get('iva_aplicado') or 0)
             p['total'] = round(neto_cobrable + iva, 2)
         cur.execute("""
@@ -2962,7 +2961,6 @@ def armado_despacho_parcial(id: str):
                        WHERE d.id_pedido=%s""", (id,))
         items = fetchall_dict(cur)
         faltantes = []
-        nuevo_total = 0.0
         for i in items:
             pedido_c = float(i['cantidad'] or 0)
             armado_c = prep.get(i['id_producto'], 0)
@@ -2970,7 +2968,6 @@ def armado_despacho_parcial(id: str):
             # Ajustar el detalle a lo realmente entregado (lo armado)
             cur.execute("UPDATE detalle_pedidos_b2b SET cantidad=%s WHERE id_pedido=%s AND id_producto=%s",
                         (armado_c, id, i['id_producto']))
-            nuevo_total += armado_c * precio
             if armado_c < pedido_c:
                 faltantes.append({
                     "id_producto": i['id_producto'],
@@ -2982,12 +2979,14 @@ def armado_despacho_parcial(id: str):
         nota = ""
         if faltantes:
             nota = "Faltó entregar: " + ", ".join([(f['nombre'] or '?') + " x" + str(int(f['falta'])) for f in faltantes])
-        # Recalcular el total del pedido a lo realmente entregado (para que la deuda sea correcta)
+        # Estado + nota. El TOTAL se recalcula con la fórmula única (respeta descuentos por producto,
+        # descuento de orden e IVA) sobre el detalle ya ajustado a lo entregado.
         try:
-            cur.execute("UPDATE pedidos_b2b SET estado='Despachado parcial', total=%s, fecha_entrega=COALESCE(fecha_entrega, NOW()), faltantes_nota=%s WHERE id=%s", (nuevo_total, nota or None, id))
+            cur.execute("UPDATE pedidos_b2b SET estado='Despachado parcial', fecha_entrega=COALESCE(fecha_entrega, NOW()), faltantes_nota=%s WHERE id=%s", (nota or None, id))
         except Exception:
             conn.rollback()
-            cur.execute("UPDATE pedidos_b2b SET estado='Despachado parcial', total=%s WHERE id=%s", (nuevo_total, id))
+            cur.execute("UPDATE pedidos_b2b SET estado='Despachado parcial' WHERE id=%s", (id,))
+        _recalcular_total_pedido_b2b(cur, id)
 
         # ── BACKORDER: crear un pedido nuevo (Pendiente) con lo que faltó entregar ──
         # Así el faltante no se pierde y entra automáticamente al panel de "qué producir".
@@ -3046,9 +3045,60 @@ def armado_despacho_parcial(id: str):
     finally:
         liberar_conexion(conn)
 
+
+def _totales_vivos_b2b(cur, filas):
+    """Recalcula en vivo (con calcular_totales_b2b) total/IVA de cada fila del listado, para que el listado
+    muestre SIEMPRE lo mismo que el comprobante interno, aunque el valor guardado esté desfasado.
+    Cantidad usada: lo ARMADO si el pedido está despachado y tiene armado registrado; si no, lo pedido.
+    Pedidos sin detalle (p.ej. saldo inicial) conservan el valor guardado."""
+    ids = [f['id'] for f in filas]
+    if not ids:
+        return filas
+    cur.execute("""
+        SELECT dp.id_pedido, dp.cantidad, dp.precio_unitario,
+               COALESCE(dp.descuento_porcentaje,0) AS dto,
+               (SELECT SUM(pi.cantidad) FROM preparacion_items pi
+                 WHERE pi.id_pedido = dp.id_pedido AND pi.id_producto = dp.id_producto) AS armado,
+               EXISTS (SELECT 1 FROM preparacion_items pi2 WHERE pi2.id_pedido = dp.id_pedido) AS hay_prep
+        FROM detalle_pedidos_b2b dp
+        WHERE dp.id_pedido = ANY(%s)
+    """, (ids,))
+    por_pedido = {}
+    for r in cur.fetchall():
+        por_pedido.setdefault(r['id_pedido'], []).append(r)
+    for f in filas:
+        rows = por_pedido.get(f['id'])
+        if not rows:
+            continue
+        despachado = f.get('estado') in ('Despachado', 'Despachado parcial')
+        lineas = []
+        for r in rows:
+            cant = r['cantidad']
+            if despachado and r['hay_prep']:
+                cant = r['armado'] if r['armado'] is not None else 0
+            lineas.append((cant, r['precio_unitario'], r['dto']))
+        lleva_iva = float(f.get('iva_aplicado') or 0) > 0
+        t = calcular_totales_b2b(lineas, float(f.get('descuento_porcentaje') or 0), lleva_iva)
+        if t['neto'] <= 0 and float(f.get('total') or 0) > 0:
+            continue  # nada armado todavía: no pisar el valor guardado
+        f['total_guardado'] = float(f.get('total') or 0)
+        f['total'] = t['neto']
+        f['iva_aplicado'] = t['iva']
+        f['total_con_iva'] = t['total']
+        f['total_sin_descuento'] = t['subtotal_neto']
+        f['descuento_monto'] = t['descuento_orden_monto']
+    return filas
+
 @app.get("/api/pedidos_b2b/historial")
 def historial_pedidos_b2b(estado: Optional[str] = None, id_distribuidor: Optional[int] = None, desde: Optional[str] = None, limite: Optional[int] = 200, modo: Optional[str] = None):
     conn = obtener_conexion()
+    def _aplicar_vivos(cur, conn):
+        filas = fetchall_dict(cur)
+        try:
+            return _totales_vivos_b2b(cur, filas)
+        except Exception:
+            conn.rollback()
+            return filas
     try:
         cur = conn.cursor(cursor_factory=RealDictCursor)
         query = """
@@ -3081,7 +3131,7 @@ def historial_pedidos_b2b(estado: Optional[str] = None, id_distribuidor: Optiona
         query += " LIMIT %s"; params.append(lim)
         try:
             cur.execute(query, tuple(params))
-            return fetchall_dict(cur)
+            return _aplicar_vivos(cur, conn)
         except Exception:
             conn.rollback()
             # Fallback si todavía no existen las columnas de guía
@@ -3108,9 +3158,37 @@ def historial_pedidos_b2b(estado: Optional[str] = None, id_distribuidor: Optiona
                 q2 += " AND (p.estado NOT IN ('Despachado','Cancelado') OR p.fecha >= CURRENT_DATE)"
             q2 += " ORDER BY p.fecha DESC LIMIT %s"; p2.append(lim)
             cur.execute(q2, tuple(p2))
-            return fetchall_dict(cur)
+            return _aplicar_vivos(cur, conn)
     finally:
         liberar_conexion(conn)
+
+@app.get("/api/pedidos_b2b/{id}/totales")
+def totales_pedido_b2b(id: int):
+    """Totales de un pedido B2B calculados en vivo con la fórmula única (misma del listado y del comprobante)."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute("""SELECT id, estado, total, COALESCE(iva_aplicado,0) AS iva_aplicado,
+                              COALESCE(descuento_porcentaje,0) AS descuento_porcentaje
+                       FROM pedidos_b2b WHERE id=%s""", (id,))
+        fila = cur.fetchone()
+        if not fila:
+            raise HTTPException(status_code=404, detail="Pedido no encontrado.")
+        fila = dict(fila)
+        guardado = {"neto": float(fila['total'] or 0), "iva": float(fila['iva_aplicado'] or 0)}
+        lineas_pedidas = []
+        cur.execute("SELECT cantidad, precio_unitario, COALESCE(descuento_porcentaje,0) AS dto FROM detalle_pedidos_b2b WHERE id_pedido=%s", (id,))
+        for r in cur.fetchall():
+            lineas_pedidas.append((r['cantidad'], r['precio_unitario'], r['dto']))
+        t = calcular_totales_b2b(lineas_pedidas, float(fila['descuento_porcentaje']), float(fila['iva_aplicado']) > 0)
+        _totales_vivos_b2b(cur, [fila])
+        return {"id": id, "estado": fila['estado'], "guardado": guardado,
+                "calculado_segun_detalle": t,
+                "mostrado_en_listado": {"neto": float(fila['total'] or 0), "iva": float(fila['iva_aplicado'] or 0),
+                                         "total": fila.get('total_con_iva')}}
+    finally:
+        liberar_conexion(conn)
+
 
 @app.get("/api/pedidos_b2b/{id}/detalle")
 def detalle_pedido_b2b(id: int):
@@ -3514,44 +3592,34 @@ def aplicar_iva_pedido(id: int, data: dict = Body(default={})):
     finally:
         liberar_conexion(conn)
 
-def _recalcular_total_pedido_b2b(cur, id_pedido):
-    """Recalcula pedidos_b2b.total combinando:
-    1) el descuento por producto (detalle_pedidos_b2b.descuento_porcentaje) sobre cada línea, y
-    2) el descuento de orden (pedidos_b2b.descuento_porcentaje) aplicado sobre ese subtotal ya descontado.
-    Si el pedido ya tenía IVA aplicado, también lo recalcula (21% del nuevo neto) para que
-    quede proporcional al importe descontado, en vez de quedar como un monto fijo desactualizado.
-    Se puede usar en cualquier estado del pedido — NO toca stock ni preparación."""
-    cur.execute("""
-        SELECT COALESCE(SUM(cantidad * precio_unitario * (1 - COALESCE(descuento_porcentaje,0)/100.0)), 0) AS subtotal
-        FROM detalle_pedidos_b2b WHERE id_pedido=%s
-    """, (id_pedido,))
-    subtotal_items = round(float(cur.fetchone()['subtotal'] or 0), 2)
+from totales_b2b import calcular_totales_b2b, IVA_B2B  # fórmula única (ver totales_b2b.py)
 
+def _recalcular_total_pedido_b2b(cur, id_pedido):
+    """Recalcula y GUARDA pedidos_b2b.total (neto), total_sin_descuento, descuento_monto e iva_aplicado
+    usando calcular_totales_b2b sobre el detalle actual del pedido. Si el pedido ya tenía IVA,
+    se recalcula (21% del nuevo neto). No toca stock ni preparación. Usar en cualquier estado."""
+    # Cursor propio (misma conexión/transacción): funciona aunque quien llama use un cursor de tuplas.
+    # (Antes, /actualizar usaba cursor de tuplas, la función fallaba y se guardaba el total del cliente SIN descuentos.)
+    cur_orig = cur
+    cur = cur_orig.connection.cursor(cursor_factory=RealDictCursor)
+    cur.execute("""SELECT cantidad, precio_unitario, COALESCE(descuento_porcentaje,0) AS dto
+                   FROM detalle_pedidos_b2b WHERE id_pedido=%s""", (id_pedido,))
+    lineas = [(r['cantidad'], r['precio_unitario'], r['dto']) for r in cur.fetchall()]
     cur.execute("SELECT COALESCE(descuento_porcentaje,0) AS pct, COALESCE(iva_aplicado,0) AS iva FROM pedidos_b2b WHERE id=%s", (id_pedido,))
     row = cur.fetchone()
     pct_orden = float(row['pct'] or 0) if row else 0.0
     tenia_iva = float(row['iva'] or 0) > 0 if row else False
 
-    if pct_orden > 0:
-        nuevo_total = round(subtotal_items * (1 - pct_orden/100), 2)
-        descuento_monto = round(subtotal_items - nuevo_total, 2)
-    else:
-        nuevo_total = subtotal_items
-        descuento_monto = 0.0
-
-    # Si el pedido ya tenía IVA aplicado, se recalcula sobre el nuevo neto (21%) para que
-    # el total combinado (neto + IVA) sí refleje el descuento aplicado.
+    t = calcular_totales_b2b(lineas, pct_orden, tenia_iva)
     if tenia_iva:
-        nuevo_iva = round(nuevo_total * 0.21, 2)
         cur.execute("""UPDATE pedidos_b2b SET total=%s, total_sin_descuento=%s, descuento_monto=%s, iva_aplicado=%s WHERE id=%s""",
-                    (nuevo_total, subtotal_items, descuento_monto, nuevo_iva, id_pedido))
+                    (t["neto"], t["subtotal_neto"], t["descuento_orden_monto"], t["iva"], id_pedido))
     else:
-        nuevo_iva = 0.0
         cur.execute("""UPDATE pedidos_b2b SET total=%s, total_sin_descuento=%s, descuento_monto=%s WHERE id=%s""",
-                    (nuevo_total, subtotal_items, descuento_monto, id_pedido))
+                    (t["neto"], t["subtotal_neto"], t["descuento_orden_monto"], id_pedido))
 
-    return {"subtotal_items": subtotal_items, "descuento_orden_pct": pct_orden,
-            "descuento_orden_monto": descuento_monto, "total": nuevo_total, "iva_aplicado": nuevo_iva}
+    return {"subtotal_items": t["subtotal_neto"], "descuento_orden_pct": pct_orden,
+            "descuento_orden_monto": t["descuento_orden_monto"], "total": t["neto"], "iva_aplicado": t["iva"]}
 
 @app.put("/api/pedidos_b2b/{id}/descuento")
 def aplicar_descuento_pedido(id: int, data: dict = Body(...)):
