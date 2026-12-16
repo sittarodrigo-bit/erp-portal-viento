@@ -1885,6 +1885,46 @@ def ingresos_distribuidores(fecha_desde: str, fecha_hasta: str):
     finally:
         liberar_conexion(conn)
 
+def _monto_cobrable_b2b(cur, conn, p):
+    """Importe a cobrar (neto + IVA) de un pedido B2B con la fórmula única: lo efectivamente armado
+    (si hay armado registrado) con descuentos por producto y de orden, más IVA si el pedido lo lleva.
+    Sin armado: el total guardado + su IVA. p: dict con id, total, iva_aplicado, descuento_porcentaje."""
+    neto_cobrable = None
+    iva = 0.0
+    lleva_iva = float(p.get('iva_aplicado') or 0) > 0
+    try:
+        cur.execute("""
+            SELECT pi.cantidad, dp.precio_unitario, COALESCE(dp.descuento_porcentaje,0) AS dto
+            FROM preparacion_items pi
+            JOIN detalle_pedidos_b2b dp ON dp.id_pedido = pi.id_pedido AND dp.id_producto = pi.id_producto
+            WHERE pi.id_pedido = %s
+        """, (p['id'],))
+        filas_arm = cur.fetchall()
+        if filas_arm:
+            t = calcular_totales_b2b([(r['cantidad'], r['precio_unitario'], r['dto']) for r in filas_arm],
+                                     float(p.get('descuento_porcentaje') or 0), lleva_iva)
+            neto_cobrable = t['neto']
+            iva = t['iva']
+    except Exception:
+        conn.rollback()
+        neto_cobrable = None
+    if neto_cobrable is None:
+        neto_cobrable = float(p.get('total') or 0)
+        iva = round(neto_cobrable * IVA_B2B, 2) if lleva_iva else 0.0
+    return round(neto_cobrable + iva, 2)
+
+def _deuda_distribuidor_b2b(cur, conn, id_dist):
+    """Deuda = importe cobrable de los pedidos despachados (total/parcial) - cobros registrados.
+    Mismo criterio que el estado de cuenta."""
+    cur.execute("""SELECT id, total, COALESCE(iva_aplicado,0) AS iva_aplicado,
+                          COALESCE(descuento_porcentaje,0) AS descuento_porcentaje
+                   FROM pedidos_b2b WHERE id_distribuidor=%s AND estado IN ('Despachado','Despachado parcial')""", (id_dist,))
+    peds = fetchall_dict(cur)
+    total_ped = sum(_monto_cobrable_b2b(cur, conn, p) for p in peds)
+    cur.execute("SELECT COALESCE(SUM(monto),0) AS t FROM cobros_distribuidores WHERE id_distribuidor=%s", (id_dist,))
+    total_cob = float(cur.fetchone()['t'] or 0)
+    return round(total_ped - total_cob, 2)
+
 @app.get("/api/distribuidores/{id_dist}/estado_cuenta")
 def estado_cuenta_distribuidor(id_dist: int):
     conn = obtener_conexion()
@@ -1902,31 +1942,8 @@ def estado_cuenta_distribuidor(id_dist: int):
         #   luego el descuento general de la orden, y el IVA proporcional a ese neto.
         # Si no hay armado registrado, se toma el total del pedido (que ya viene con descuentos).
         for p in pedidos:
-            neto_cobrable = None
-            lleva_iva = float(p.get('iva_aplicado') or 0) > 0
-            try:
-                cur.execute("""
-                    SELECT pi.cantidad, dp.precio_unitario, COALESCE(dp.descuento_porcentaje,0) AS dto
-                    FROM preparacion_items pi
-                    JOIN detalle_pedidos_b2b dp ON dp.id_pedido = pi.id_pedido AND dp.id_producto = pi.id_producto
-                    WHERE pi.id_pedido = %s
-                """, (p['id'],))
-                filas_arm = cur.fetchall()
-                if filas_arm:
-                    # Fórmula única (totales_b2b.py): lo armado, descuentos por producto + de orden, IVA sobre el neto
-                    t = calcular_totales_b2b([(r['cantidad'], r['precio_unitario'], r['dto']) for r in filas_arm],
-                                             float(p.get('descuento_porcentaje') or 0), lleva_iva)
-                    neto_cobrable = t['neto']
-                    iva = t['iva']
-            except Exception:
-                conn.rollback()
-                neto_cobrable = None
-
-            if neto_cobrable is None:
-                neto_cobrable = float(p['total'] or 0)
-                iva = round(neto_cobrable * IVA_B2B, 2) if lleva_iva else 0.0
             p['total_pedido'] = float(p['total'] or 0) + float(p.get('iva_aplicado') or 0)
-            p['total'] = round(neto_cobrable + iva, 2)
+            p['total'] = _monto_cobrable_b2b(cur, conn, p)
         cur.execute("""
             SELECT c.id, c.fecha::text, c.monto, c.metodo, c.referencia, c.notas, c.id_pedido,
                    e.nombre as empleado_nombre, e.apellido as empleado_apellido
@@ -9041,11 +9058,7 @@ def mp_crear_pago_libre(data: PagoLibre, request: Request):
         if not dist:
             raise HTTPException(status_code=404, detail="Distribuidor no encontrado")
         # Calcular deuda actual (pedidos despachados - cobros)
-        cur.execute("SELECT COALESCE(SUM(total),0) AS t FROM pedidos_b2b WHERE id_distribuidor=%s AND estado='Despachado'", (data.id_distribuidor,))
-        total_ped = float(cur.fetchone()['t'] or 0)
-        cur.execute("SELECT COALESCE(SUM(monto),0) AS t FROM cobros_distribuidores WHERE id_distribuidor=%s", (data.id_distribuidor,))
-        total_cob = float(cur.fetchone()['t'] or 0)
-        deuda = round(total_ped - total_cob, 2)
+        deuda = _deuda_distribuidor_b2b(cur, conn, data.id_distribuidor)  # misma fórmula que el estado de cuenta
         if deuda <= 0:
             raise HTTPException(status_code=400, detail="No tenés deuda pendiente para pagar.")
         if data.monto > deuda + 0.5:
@@ -9130,7 +9143,12 @@ def mp_crear_pago(id_pedido: int, request: Request):
         cur.execute("SELECT COUNT(*) AS c FROM cobros_distribuidores WHERE id_pedido=%s", (id_pedido,))
         if cur.fetchone()['c'] > 0:
             raise HTTPException(status_code=400, detail="Este pedido ya tiene un cobro registrado.")
-        total = float(pedido['total'] or 0)
+        # Importe a cobrar = neto con descuentos + IVA (si lleva), misma fórmula que el estado de cuenta
+        cur.execute("""SELECT id, total, COALESCE(iva_aplicado,0) AS iva_aplicado,
+                              COALESCE(descuento_porcentaje,0) AS descuento_porcentaje
+                       FROM pedidos_b2b WHERE id=%s""", (id_pedido,))
+        _fila_cob = cur.fetchone()
+        total = _monto_cobrable_b2b(cur, conn, dict(_fila_cob)) if _fila_cob else float(pedido['total'] or 0)
         if total <= 0:
             raise HTTPException(status_code=400, detail="El pedido no tiene un total válido.")
         # base_url a partir del request
