@@ -6,6 +6,7 @@ from typing import List, Optional
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import os
+import json
 import secrets
 
 def generar_codigo_acceso(longitud=12):
@@ -171,6 +172,13 @@ def _migrar_bd():
                 error TEXT
             )
         """)
+        # Snapshot editable de la factura B2B (detalle, observaciones, razón social del receptor)
+        for _col in ('detalle_json TEXT', 'observaciones TEXT', 'razon_social_receptor TEXT'):
+            try:
+                cur.execute("ALTER TABLE afip_facturas ADD COLUMN IF NOT EXISTS " + _col)
+                conn.commit()
+            except Exception:
+                conn.rollback()
         # Saldo disponible en cierres (para retiros parciales desde cierres anteriores)
         cur.execute("""
             ALTER TABLE pos_cajas
@@ -9688,31 +9696,72 @@ def afip_facturar_pedido_b2b(id_pedido: int, data: dict = Body(...)):
             raise
         except Exception:
             conn.rollback()
-        neto = float(ped.get('total') or 0)
-        if neto <= 0:
-            raise HTTPException(status_code=400, detail="El total del pedido es 0 o inválido.")
         tipo = int(data.get('tipo_comprobante', 6))
+        if tipo not in (1, 6):
+            raise HTTPException(status_code=400, detail="Tipo de comprobante inválido (1=A, 6=B).")
         doc_tipo = int(data.get('doc_tipo', 99))
         # Limpiar el CUIT/DNI: quitar guiones, puntos y espacios (AFIP espera solo números)
         doc_nro = str(data.get('doc_nro') or '0').replace('-', '').replace('.', '').replace(' ', '').strip()
         if not doc_nro or not doc_nro.isdigit():
             doc_nro = '0'
+        if tipo == 1 and (doc_tipo != 80 or len(doc_nro) != 11):
+            raise HTTPException(status_code=400, detail="Factura A requiere un CUIT de 11 dígitos.")
         id_local = int(data.get('id_local') or 1)
         # Punto de venta según el local
         cur.execute("SELECT punto_venta_afip FROM pos_locales WHERE id=%s", (id_local,))
         loc = cur.fetchone()
         pv = int(loc['punto_venta_afip']) if loc and loc.get('punto_venta_afip') else int(os.environ.get('AFIP_PUNTO_VENTA', 5))
-        # p.total en pedidos_b2b es el NETO (sin IVA). El IVA ya aplicado (si corresponde)
-        # se guarda por separado en iva_aplicado y se suma, no se descuenta.
-        iva_ya_aplicado = float(ped.get('iva_aplicado') or 0)
-        if iva_ya_aplicado > 0:
-            iva = round(iva_ya_aplicado, 2)
-        elif tipo in (1, 6):
-            # Si el pedido no tiene IVA aplicado todavía pero se factura como A/B, se calcula el 21% sobre el neto.
-            iva = round(neto * 0.21, 2)
+
+        items_in = data.get('items')
+        detalle_json = None
+        if isinstance(items_in, list) and len(items_in) > 0:
+            # ---- Modo EDITOR: los importes se RECALCULAN en el servidor desde las líneas editadas ----
+            lineas = []
+            neto = 0.0
+            for it in items_in:
+                desc_txt = str(it.get('descripcion') or '').strip()[:200]
+                cant = float(it.get('cantidad') or 0)
+                precio = float(it.get('precio_unitario') or 0)
+                dto = float(it.get('descuento_porcentaje') or 0)
+                if not desc_txt:
+                    raise HTTPException(status_code=400, detail="Hay una línea sin descripción.")
+                if cant <= 0 or precio < 0 or dto < 0 or dto > 100:
+                    raise HTTPException(status_code=400, detail=f"Línea inválida: {desc_txt}")
+                sub = round(cant * precio * (1 - dto / 100.0), 2)
+                neto += sub
+                lineas.append({"descripcion": desc_txt, "cantidad": cant, "precio_unitario": precio,
+                               "descuento_porcentaje": dto, "subtotal": sub})
+            dto_gl = float(data.get('descuento_global_porcentaje') or 0)
+            if dto_gl < 0 or dto_gl > 100:
+                raise HTTPException(status_code=400, detail="Descuento global inválido.")
+            neto = round(neto * (1 - dto_gl / 100.0), 2)
+            if neto <= 0:
+                raise HTTPException(status_code=400, detail="El neto de la factura es 0 o inválido.")
+            aplicar_iva = bool(data.get('aplicar_iva', True)) and tipo in (1, 6)
+            iva = round(neto * 0.21, 2) if aplicar_iva else 0.0
+            total = round(neto + iva, 2)
+            # Control de seguridad: lo que vio el usuario en pantalla debe coincidir con lo calculado acá
+            total_pantalla = data.get('total_esperado')
+            if total_pantalla is not None and abs(float(total_pantalla) - total) > 0.011:
+                raise HTTPException(status_code=409,
+                    detail=f"El total de pantalla (${float(total_pantalla):,.2f}) no coincide con el calculado (${total:,.2f}). Reabrí el editor y revisá.")
+            detalle_json = json.dumps({"items": lineas, "descuento_global_porcentaje": dto_gl,
+                                       "aplicar_iva": aplicar_iva}, ensure_ascii=False)
         else:
-            iva = 0.0
-        total = round(neto + iva, 2)
+            # ---- Modo clásico (sin editor): se factura el pedido tal cual ----
+            neto = float(ped.get('total') or 0)
+            if neto <= 0:
+                raise HTTPException(status_code=400, detail="El total del pedido es 0 o inválido.")
+            iva_ya_aplicado = float(ped.get('iva_aplicado') or 0)
+            if iva_ya_aplicado > 0:
+                iva = round(iva_ya_aplicado, 2)
+            elif tipo in (1, 6):
+                iva = round(neto * 0.21, 2)
+            else:
+                iva = 0.0
+            total = round(neto + iva, 2)
+        observaciones = str(data.get('observaciones') or '').strip()[:500] or None
+        razon_receptor = str(data.get('razon_social') or ped.get('razon_social') or '').strip()[:200] or None
         # CondicionIVAReceptorId: código numérico que espera AFIP (1=RI, 5=Consumidor Final)
         cond_iva = 1 if tipo == 1 else 5
         resultado = afip_service.emitir_factura(
@@ -9721,13 +9770,26 @@ def afip_facturar_pedido_b2b(id_pedido: int, data: dict = Body(...)):
         )
         # Guardar en la base (mismas columnas que el POS: cae_vto, estado, entorno)
         try:
-            cur.execute("""INSERT INTO afip_facturas
-                           (id_local, id_pedido_b2b, punto_venta, tipo_comprobante, numero,
-                            doc_tipo, doc_nro, neto, iva, total, cae, cae_vto, estado, entorno, fecha)
-                           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'emitida',%s,NOW())""",
-                       (id_local, id_pedido, pv, tipo, resultado.get('numero'),
-                        doc_tipo, doc_nro, neto, iva, total,
-                        resultado.get('cae'), resultado.get('cae_vto'), resultado.get('entorno')))
+            try:
+                cur.execute("""INSERT INTO afip_facturas
+                               (id_local, id_pedido_b2b, punto_venta, tipo_comprobante, numero,
+                                doc_tipo, doc_nro, neto, iva, total, cae, cae_vto, estado, entorno, fecha,
+                                detalle_json, observaciones, razon_social_receptor)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'emitida',%s,NOW(),%s,%s,%s)""",
+                           (id_local, id_pedido, pv, tipo, resultado.get('numero'),
+                            doc_tipo, doc_nro, neto, iva, total,
+                            resultado.get('cae'), resultado.get('cae_vto'), resultado.get('entorno'),
+                            detalle_json, observaciones, razon_receptor))
+            except Exception:
+                # Si las columnas de snapshot aún no existen, guardar igual lo fiscal esencial
+                conn.rollback()
+                cur.execute("""INSERT INTO afip_facturas
+                               (id_local, id_pedido_b2b, punto_venta, tipo_comprobante, numero,
+                                doc_tipo, doc_nro, neto, iva, total, cae, cae_vto, estado, entorno, fecha)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,'emitida',%s,NOW())""",
+                           (id_local, id_pedido, pv, tipo, resultado.get('numero'),
+                            doc_tipo, doc_nro, neto, iva, total,
+                            resultado.get('cae'), resultado.get('cae_vto'), resultado.get('entorno')))
             conn.commit()
         except Exception as e_guardar:
             conn.rollback()
@@ -9736,7 +9798,7 @@ def afip_facturar_pedido_b2b(id_pedido: int, data: dict = Body(...)):
             raise HTTPException(status_code=500,
                 detail=f"⚠️ La factura se emitió en AFIP (CAE {resultado.get('cae')}) pero NO se pudo guardar: {e_guardar}. Anotá el CAE.")
         return {"status": "ok", "cae": resultado.get('cae'), "numero": resultado.get('numero'),
-                "tipo": tipo, "total": total, "distribuidor": ped.get('razon_social')}
+                "tipo": tipo, "neto": neto, "iva": iva, "total": total, "distribuidor": ped.get('razon_social')}
     except HTTPException:
         raise
     except Exception as e:

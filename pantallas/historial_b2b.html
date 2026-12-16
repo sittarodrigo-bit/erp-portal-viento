@@ -1668,6 +1668,8 @@
         function cerrarModalDist() {
             var m = document.getElementById('modal-dist');
             m.classList.add('hidden'); m.classList.remove('flex');
+            var caja = document.getElementById('md-cuerpo').parentElement;
+            if (caja) { caja.classList.remove('max-w-4xl'); caja.classList.add('max-w-lg'); }
         }
         function abrirModalDist(titulo, htmlCuerpo) {
             document.getElementById('md-titulo').textContent = titulo;
@@ -2000,62 +2002,268 @@
             } catch(e) { mostrarToast('No se pudo guardar: ' + (e.message||'')); }
         }
 
-        // ===== Facturación AFIP para pedidos B2B =====
-        function abrirFacturar(p) {
-            var tieneCuit = p.dist_cuit && p.dist_cuit.replace(/[^0-9]/g,'').length >= 10;
-            var tipoProp = tieneCuit ? 1 : 6;
-            var docTipoProp = tieneCuit ? 80 : 99;
-            var html = ''
-                + '<div class="bg-red-900/20 border border-red-800 rounded-lg p-3 mb-4 text-red-300 text-sm">⚠️ Esta acción emite una factura REAL en AFIP. Tiene CAE y valor fiscal. No se puede anular fácilmente.</div>'
-                + '<p class="text-gray-400 text-sm mb-3">Pedido <b class="text-white">#' + String(p.id).padStart(4,'0') + '</b> · <b class="text-white">' + (p.distribuidor||'') + '</b></p>'
-                + '<div class="grid grid-cols-2 gap-3 mb-4">'
-                + '<div><p class="text-gray-500 text-xs mb-1">Total a facturar</p><p class="text-neon font-bold text-xl">$ ' + (parseFloat(p.total||0) + parseFloat(p.iva_aplicado||0)).toLocaleString('es-AR') + '</p></div>'
-                + '<div><p class="text-gray-500 text-xs mb-1">CUIT del distribuidor</p><p class="text-white font-bold">' + (p.dist_cuit || '— sin CUIT') + '</p></div>'
-                + '</div>'
-                + '<label class="block text-gray-400 text-xs mb-1">Tipo de comprobante</label>'
-                + '<select id="fac-tipo" onchange="actualizarDocTipo()" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2 mb-3">'
-                + '<option value="1" ' + (tipoProp===1?'selected':'') + '>Factura A (responsable inscripto con CUIT)</option>'
-                + '<option value="6" ' + (tipoProp===6?'selected':'') + '>Factura B (consumidor final / sin CUIT)</option>'
-                + '</select>'
-                + '<div id="fac-cuit-row" class="' + (tipoProp===6?'hidden':'') + '">'
-                + '<label class="block text-gray-400 text-xs mb-1">CUIT del receptor</label>'
-                + '<input id="fac-doc" value="' + (p.dist_cuit||'') + '" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2 mb-3" placeholder="Sin guiones, solo números">'
-                + '</div>'
-                + '<label class="block text-gray-400 text-xs mb-1">Local emisor (punto de venta)</label>'
-                + '<select id="fac-local" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2 mb-4" id="fac-local">'
-                + '<option value="1">Portalito (PV 5)</option>'
-                + '<option value="2">Sarmiento (PV 7)</option>'
-                + '</select>'
-                + '<button onclick="emitirFactura(' + p.id + ')" class="w-full bg-blue-700 hover:bg-blue-600 text-white font-bold py-3 rounded text-lg">🧾 Emitir factura en AFIP</button>';
-            abrirModalDist('🧾 Facturar pedido B2B', html);
+        // ===== Facturación AFIP para pedidos B2B (EDITOR DE FACTURA) =====
+        var facEd = null; // estado del editor
+
+        function facEsc(v) {
+            return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
         }
-        function actualizarDocTipo() {
-            var tipo = document.getElementById('fac-tipo').value;
-            var row = document.getElementById('fac-cuit-row');
-            if (tipo === '1') row.classList.remove('hidden');
-            else row.classList.add('hidden');
-        }
-        async function emitirFactura(idPedido) {
-            var tipo = parseInt(document.getElementById('fac-tipo').value);
-            var docNro = (document.getElementById('fac-doc') || {value:''}).value.replace(/[^0-9]/g,'') || '0';
-            var idLocal = parseInt(document.getElementById('fac-local').value);
-            var docTipo = tipo === 1 ? 80 : 99;
-            if (tipo === 1 && docNro.length < 10) {
-                mostrarToast('⚠️ Ingresá un CUIT válido para Factura A'); return;
-            }
-            if (!confirm('¿Confirmás la emisión de la factura en AFIP?\n\nEsta acción es irreversible y tiene valor fiscal.')) return;
+        function facR2(n) { return Math.round((parseFloat(n) || 0) * 100) / 100; }
+        function facMoney(n) { return '$ ' + facR2(n).toLocaleString('es-AR', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+
+        async function abrirFacturar(p) {
+            facEd = {
+                p: p, paso: 'editar', items: [], enviando: false,
+                tipo: (p.dist_cuit && p.dist_cuit.replace(/[^0-9]/g,'').length >= 10) ? 1 : 6,
+                doc: (p.dist_cuit || '').replace(/[^0-9]/g,''),
+                razon: p.distribuidor || '',
+                idLocal: 1,
+                dtoGlobal: parseFloat(p.descuento_porcentaje || 0),
+                aplicarIva: true,
+                obs: '',
+                locales: [{id: 1, nombre: 'Portalito', punto_venta_afip: 5}, {id: 2, nombre: 'Sarmiento', punto_venta_afip: 7}]
+            };
+            abrirModalDist('🧾 Editar factura · Pedido #' + String(p.id).padStart(4,'0'), '<p class="text-gray-400 text-sm">Cargando ítems del pedido…</p>');
             try {
-                var r = await fetch(API_URL + '/afip/facturar_pedido_b2b/' + idPedido, {
-                    method: 'POST', headers: {'Content-Type':'application/json'},
-                    body: JSON.stringify({ tipo_comprobante: tipo, doc_tipo: docTipo, doc_nro: docNro, id_local: idLocal })
+                var rs = await Promise.all([
+                    fetch(API_URL + '/pedidos_b2b/' + p.id + '/detalle').then(function(r){ return r.json(); }),
+                    fetch(API_URL + '/pos/locales').then(function(r){ return r.ok ? r.json() : null; }).catch(function(){ return null; })
+                ]);
+                var det = Array.isArray(rs[0]) ? rs[0] : [];
+                if (Array.isArray(rs[1]) && rs[1].length) facEd.locales = rs[1];
+                facEd.items = det.map(function(i) {
+                    return {
+                        descripcion: i.producto || i.sku || 'Producto',
+                        cantidad: parseFloat(i.cantidad || 0),
+                        precio_unitario: parseFloat(i.precio_unitario || 0),
+                        descuento_porcentaje: parseFloat(i.descuento_porcentaje || 0)
+                    };
                 });
-                var data = await r.json();
-                if (!r.ok) throw new Error(data.detail || 'Error al facturar');
+                if (!facEd.items.length) facEd.items.push({descripcion: '', cantidad: 1, precio_unitario: 0, descuento_porcentaje: 0});
+                // IVA: por defecto se aplica, salvo que el pedido esté sin IVA y se facture B (se respeta lo que hay en el pedido)
+                facEd.aplicarIva = true;
+                // Local por defecto: el primero de la lista
+                facEd.idLocal = parseInt(facEd.locales[0].id);
+            } catch (e) {
                 cerrarModalDist();
-                mostrarToast('✅ Factura emitida · CAE: ' + data.cae);
+                mostrarToast('❌ No se pudo cargar el pedido: ' + (e.message || ''));
+                return;
+            }
+            facRender();
+        }
+
+        function facCalc() {
+            var e = facEd, neto = 0;
+            e.items.forEach(function(it) {
+                it._sub = facR2((parseFloat(it.cantidad)||0) * (parseFloat(it.precio_unitario)||0) * (1 - (parseFloat(it.descuento_porcentaje)||0)/100));
+                neto += it._sub;
+            });
+            var bruto = facR2(neto);
+            var dtoMonto = facR2(bruto * (parseFloat(e.dtoGlobal)||0) / 100);
+            neto = facR2(bruto - dtoMonto);
+            var iva = (e.aplicarIva && (e.tipo === 1 || e.tipo === 6)) ? facR2(neto * 0.21) : 0;
+            return {bruto: bruto, dtoMonto: dtoMonto, neto: neto, iva: iva, total: facR2(neto + iva)};
+        }
+
+        function facRender() {
+            var e = facEd, body = document.getElementById('md-cuerpo');
+            // el modal de distribuidores es angosto: lo ensanchamos para el editor
+            var caja = body.parentElement; if (caja) { caja.classList.remove('max-w-lg'); caja.classList.add('max-w-4xl'); }
+            body.innerHTML = e.paso === 'editar' ? facHtmlEditar() : facHtmlRevisar();
+            if (e.paso === 'editar') facActualizarTotales();
+        }
+
+        function facHtmlEditar() {
+            var e = facEd, p = e.p;
+            var opcionesLocal = e.locales.map(function(l) {
+                return '<option value="' + l.id + '" ' + (parseInt(l.id) === e.idLocal ? 'selected' : '') + '>' + facEsc(l.nombre) + (l.punto_venta_afip ? ' (PV ' + l.punto_venta_afip + ')' : '') + '</option>';
+            }).join('');
+            var filas = e.items.map(function(it, i) {
+                return '<tr class="border-b border-gray-800">'
+                    + '<td class="p-1"><input value="' + facEsc(it.descripcion) + '" oninput="facSet(' + i + ',\'descripcion\',this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-1.5 text-sm"></td>'
+                    + '<td class="p-1 w-20"><input type="number" min="0" step="any" value="' + it.cantidad + '" oninput="facSet(' + i + ',\'cantidad\',this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-1.5 text-sm text-right"></td>'
+                    + '<td class="p-1 w-28"><input type="number" min="0" step="any" value="' + it.precio_unitario + '" oninput="facSet(' + i + ',\'precio_unitario\',this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-1.5 text-sm text-right"></td>'
+                    + '<td class="p-1 w-20"><input type="number" min="0" max="100" step="any" value="' + it.descuento_porcentaje + '" oninput="facSet(' + i + ',\'descuento_porcentaje\',this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-1.5 text-sm text-right"></td>'
+                    + '<td class="p-1 w-28 text-right text-gray-200 text-sm" id="fac-sub-' + i + '">—</td>'
+                    + '<td class="p-1 w-8 text-center"><button onclick="facQuitar(' + i + ')" class="text-red-400 hover:text-red-300 text-lg leading-none" title="Quitar línea">×</button></td>'
+                    + '</tr>';
+            }).join('');
+            return ''
+                + '<div class="bg-red-900/20 border border-red-800 rounded-lg p-3 mb-4 text-red-300 text-sm">⚠️ Al confirmar se emite una factura REAL en AFIP (CAE, valor fiscal). Editás solo la factura: el pedido no se modifica.</div>'
+                + '<div class="grid grid-cols-1 md:grid-cols-2 gap-3 mb-4">'
+                + '  <div><label class="block text-gray-400 text-xs mb-1">Tipo de comprobante</label>'
+                + '  <select onchange="facSetTipo(this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2">'
+                + '  <option value="1" ' + (e.tipo===1?'selected':'') + '>Factura A (Resp. Inscripto, con CUIT)</option>'
+                + '  <option value="6" ' + (e.tipo===6?'selected':'') + '>Factura B (Consumidor final / sin CUIT)</option></select></div>'
+                + '  <div><label class="block text-gray-400 text-xs mb-1">Local emisor (punto de venta)</label>'
+                + '  <select onchange="facEd.idLocal=parseInt(this.value)" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2">' + opcionesLocal + '</select></div>'
+                + '  <div><label class="block text-gray-400 text-xs mb-1">Razón social del receptor</label>'
+                + '  <input value="' + facEsc(e.razon) + '" oninput="facEd.razon=this.value" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2"></div>'
+                + '  <div id="fac-cuit-row" class="' + (e.tipo===6?'hidden':'') + '"><label class="block text-gray-400 text-xs mb-1">CUIT del receptor (11 dígitos)</label>'
+                + '  <input value="' + facEsc(e.doc) + '" oninput="facEd.doc=this.value.replace(/[^0-9]/g,\'\')" inputmode="numeric" maxlength="13" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2" placeholder="Solo números"></div>'
+                + '</div>'
+                + '<div class="overflow-x-auto mb-2"><table class="w-full text-left min-w-[560px]"><thead><tr class="text-gray-500 text-xs border-b border-gray-700">'
+                + '<th class="p-1">Descripción</th><th class="p-1 text-right">Cant.</th><th class="p-1 text-right">Precio unit. (neto)</th><th class="p-1 text-right">Desc. %</th><th class="p-1 text-right">Subtotal</th><th></th></tr></thead>'
+                + '<tbody>' + filas + '</tbody></table></div>'
+                + '<button onclick="facAgregar()" class="text-neon text-sm hover:underline mb-4">+ Agregar línea</button>'
+                + '<div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">'
+                + '  <div class="space-y-3">'
+                + '    <div><label class="block text-gray-400 text-xs mb-1">Descuento general sobre la factura (%)</label>'
+                + '    <input type="number" min="0" max="100" step="any" value="' + e.dtoGlobal + '" oninput="facEd.dtoGlobal=this.value; facActualizarTotales()" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2"></div>'
+                + '    <label class="flex items-center gap-2 text-gray-300 text-sm"><input type="checkbox" ' + (e.aplicarIva?'checked':'') + ' onchange="facEd.aplicarIva=this.checked; facActualizarTotales()"> Discriminar IVA 21%</label>'
+                + '    <div><label class="block text-gray-400 text-xs mb-1">Observaciones (se guardan con la factura)</label>'
+                + '    <textarea rows="2" oninput="facEd.obs=this.value" class="w-full bg-gray-800 border border-gray-700 text-white rounded p-2 text-sm">' + facEsc(e.obs) + '</textarea></div>'
+                + '  </div>'
+                + '  <div class="bg-gray-800/60 border border-gray-700 rounded-lg p-4 text-sm self-start">'
+                + '    <div class="flex justify-between text-gray-400"><span>Subtotal ítems</span><span id="fac-t-bruto">—</span></div>'
+                + '    <div class="flex justify-between text-gray-400"><span>Descuento general</span><span id="fac-t-dto">—</span></div>'
+                + '    <div class="flex justify-between text-gray-200 mt-1"><span>Neto gravado</span><span id="fac-t-neto">—</span></div>'
+                + '    <div class="flex justify-between text-gray-200"><span>IVA 21%</span><span id="fac-t-iva">—</span></div>'
+                + '    <div class="flex justify-between text-neon font-bold text-xl mt-2 pt-2 border-t border-gray-700"><span>TOTAL</span><span id="fac-t-total">—</span></div>'
+                + '    <p id="fac-t-aviso" class="text-amber-400 text-xs mt-2 hidden"></p>'
+                + '  </div>'
+                + '</div>'
+                + '<div class="flex gap-3">'
+                + '<button onclick="cerrarModalDist()" class="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold py-3 rounded">Cancelar</button>'
+                + '<button onclick="facIrARevisar()" class="flex-[2] bg-blue-700 hover:bg-blue-600 text-white font-bold py-3 rounded text-lg">👁 Revisar factura →</button>'
+                + '</div>';
+        }
+
+        function facSet(i, campo, valor) {
+            var it = facEd.items[i]; if (!it) return;
+            it[campo] = (campo === 'descripcion') ? valor : valor;
+            facActualizarTotales();
+        }
+        function facQuitar(i) {
+            if (facEd.items.length <= 1) { mostrarToast('La factura necesita al menos una línea'); return; }
+            facEd.items.splice(i, 1); facRender();
+        }
+        function facAgregar() {
+            facEd.items.push({descripcion: '', cantidad: 1, precio_unitario: 0, descuento_porcentaje: 0});
+            facRender();
+        }
+        function facSetTipo(v) {
+            facEd.tipo = parseInt(v);
+            var row = document.getElementById('fac-cuit-row');
+            if (row) row.classList.toggle('hidden', facEd.tipo === 6);
+            facActualizarTotales();
+        }
+        function facActualizarTotales() {
+            var c = facCalc(), e = facEd;
+            e.items.forEach(function(it, i) { var el = document.getElementById('fac-sub-' + i); if (el) el.textContent = facMoney(it._sub); });
+            var set = function(id, v) { var el = document.getElementById(id); if (el) el.textContent = v; };
+            set('fac-t-bruto', facMoney(c.bruto));
+            set('fac-t-dto', c.dtoMonto > 0 ? '− ' + facMoney(c.dtoMonto) : '—');
+            set('fac-t-neto', facMoney(c.neto));
+            set('fac-t-iva', e.aplicarIva && e.tipo !== 11 ? facMoney(c.iva) : '—');
+            set('fac-t-total', facMoney(c.total));
+            var orig = facR2(parseFloat(e.p.total||0) + parseFloat(e.p.iva_aplicado||0));
+            var av = document.getElementById('fac-t-aviso');
+            if (av) {
+                if (Math.abs(orig - c.total) > 0.01) { av.textContent = '⚠️ Difiere del total del pedido (' + facMoney(orig) + ') en ' + facMoney(c.total - orig) + '.'; av.classList.remove('hidden'); }
+                else av.classList.add('hidden');
+            }
+        }
+
+        function facValidar() {
+            var e = facEd, c = facCalc();
+            if (e.tipo === 1 && (e.doc || '').length !== 11) return 'Factura A requiere un CUIT de 11 dígitos.';
+            for (var i = 0; i < e.items.length; i++) {
+                var it = e.items[i];
+                if (!String(it.descripcion||'').trim()) return 'La línea ' + (i+1) + ' no tiene descripción.';
+                if (!(parseFloat(it.cantidad) > 0)) return 'La línea ' + (i+1) + ' tiene cantidad inválida.';
+                if (parseFloat(it.precio_unitario) < 0 || isNaN(parseFloat(it.precio_unitario))) return 'La línea ' + (i+1) + ' tiene precio inválido.';
+                var d = parseFloat(it.descuento_porcentaje); if (isNaN(d) || d < 0 || d > 100) return 'La línea ' + (i+1) + ' tiene descuento inválido.';
+            }
+            var g = parseFloat(e.dtoGlobal); if (isNaN(g) || g < 0 || g > 100) return 'Descuento general inválido.';
+            if (c.neto <= 0) return 'El neto de la factura debe ser mayor a 0.';
+            return null;
+        }
+        function facIrARevisar() {
+            var err = facValidar();
+            if (err) { mostrarToast('⚠️ ' + err); return; }
+            facEd.paso = 'revisar'; facRender();
+        }
+        function facVolver() { facEd.paso = 'editar'; facRender(); }
+
+        function facHtmlRevisar() {
+            var e = facEd, c = facCalc();
+            var loc = e.locales.find(function(l){ return parseInt(l.id) === e.idLocal; }) || {};
+            var hoy = new Date().toLocaleDateString('es-AR');
+            var filas = e.items.map(function(it) {
+                return '<tr class="border-b border-gray-200"><td class="p-1.5">' + facEsc(it.descripcion) + '</td>'
+                    + '<td class="p-1.5 text-right">' + (parseFloat(it.cantidad)||0) + '</td>'
+                    + '<td class="p-1.5 text-right">' + facMoney(it.precio_unitario) + '</td>'
+                    + '<td class="p-1.5 text-right">' + ((parseFloat(it.descuento_porcentaje)||0) > 0 ? (parseFloat(it.descuento_porcentaje)) + '%' : '—') + '</td>'
+                    + '<td class="p-1.5 text-right">' + facMoney(it._sub) + '</td></tr>';
+            }).join('');
+            return ''
+                + '<div class="bg-amber-900/20 border border-amber-700 rounded-lg p-3 mb-3 text-amber-300 text-sm">Revisá los datos. Al confirmar se emite en AFIP con <b>fecha de hoy (' + hoy + ')</b> y no se puede editar después.</div>'
+                + '<div class="bg-white text-gray-900 rounded-lg p-4 mb-4 text-sm">'
+                + '  <div class="flex justify-between items-start border-b-2 border-gray-900 pb-2 mb-2">'
+                + '    <div><div class="font-bold text-base">' + facEsc((typeof empresa !== 'undefined' && empresa && (empresa.nombre || empresa.razon_social)) || 'PORTAL DEL VIENTO') + '</div><div class="text-xs text-gray-600">IVA Responsable Inscripto</div></div>'
+                + '    <div class="text-center border-2 border-gray-900 px-3"><div class="text-2xl font-bold leading-none">' + (e.tipo === 1 ? 'A' : 'B') + '</div><div class="text-[9px]">COD. ' + (e.tipo === 1 ? '001' : '006') + '</div></div>'
+                + '    <div class="text-right text-xs"><div class="font-bold text-sm">FACTURA</div><div>Punto de venta: ' + facEsc(loc.punto_venta_afip || '—') + ' (' + facEsc(loc.nombre || '') + ')</div><div>Fecha: ' + hoy + '</div></div>'
+                + '  </div>'
+                + '  <div class="text-xs mb-2"><div><b>Razón social:</b> ' + facEsc(e.razon || '—') + '</div>'
+                + '  <div><b>' + (e.tipo === 1 ? 'CUIT' : 'Documento') + ':</b> ' + (e.tipo === 1 ? facEsc(e.doc) : 'Consumidor Final') + ' · <b>Cond. IVA:</b> ' + (e.tipo === 1 ? 'Responsable Inscripto' : 'Consumidor Final') + '</div></div>'
+                + '  <table class="w-full text-xs mb-2"><thead><tr class="border-b border-gray-900 text-left"><th class="p-1.5">Descripción</th><th class="p-1.5 text-right">Cant.</th><th class="p-1.5 text-right">P. unit.</th><th class="p-1.5 text-right">Desc.</th><th class="p-1.5 text-right">Subtotal</th></tr></thead><tbody>' + filas + '</tbody></table>'
+                + '  <div class="text-right text-xs space-y-0.5">'
+                + '    <div>Subtotal ítems: ' + facMoney(c.bruto) + '</div>'
+                + (c.dtoMonto > 0 ? '<div>Descuento general (' + (parseFloat(e.dtoGlobal)||0) + '%): − ' + facMoney(c.dtoMonto) + '</div>' : '')
+                + '    <div>Neto gravado: ' + facMoney(c.neto) + '</div>'
+                + '    <div>IVA 21%: ' + facMoney(c.iva) + '</div>'
+                + '    <div class="text-base font-bold pt-1">TOTAL: ' + facMoney(c.total) + '</div>'
+                + '  </div>'
+                + (e.obs.trim() ? '<div class="text-xs text-gray-600 mt-2 border-t border-gray-300 pt-1"><b>Obs.:</b> ' + facEsc(e.obs) + '</div>' : '')
+                + '</div>'
+                + '<div class="flex gap-3">'
+                + '<button onclick="facVolver()" ' + (e.enviando?'disabled':'') + ' class="flex-1 bg-gray-800 hover:bg-gray-700 text-gray-300 font-bold py-3 rounded">← Volver a editar</button>'
+                + '<button id="fac-btn-emitir" onclick="facEmitir()" ' + (e.enviando?'disabled':'') + ' class="flex-[2] bg-green-700 hover:bg-green-600 text-white font-bold py-3 rounded text-lg">✅ Confirmar y emitir en AFIP</button>'
+                + '</div>';
+        }
+
+        async function facEmitir() {
+            var e = facEd;
+            if (e.enviando) return;
+            var err = facValidar();
+            if (err) { mostrarToast('⚠️ ' + err); facVolver(); return; }
+            var c = facCalc();
+            e.enviando = true;
+            var btn = document.getElementById('fac-btn-emitir');
+            if (btn) { btn.disabled = true; btn.textContent = 'Emitiendo en AFIP…'; }
+            try {
+                var r = await fetch(API_URL + '/afip/facturar_pedido_b2b/' + e.p.id, {
+                    method: 'POST', headers: {'Content-Type':'application/json'},
+                    body: JSON.stringify({
+                        tipo_comprobante: e.tipo,
+                        doc_tipo: e.tipo === 1 ? 80 : 99,
+                        doc_nro: e.tipo === 1 ? e.doc : '0',
+                        id_local: e.idLocal,
+                        razon_social: e.razon,
+                        observaciones: e.obs,
+                        aplicar_iva: e.aplicarIva,
+                        descuento_global_porcentaje: parseFloat(e.dtoGlobal) || 0,
+                        items: e.items.map(function(it) {
+                            return {descripcion: String(it.descripcion).trim(), cantidad: parseFloat(it.cantidad),
+                                    precio_unitario: parseFloat(it.precio_unitario), descuento_porcentaje: parseFloat(it.descuento_porcentaje) || 0};
+                        }),
+                        total_esperado: c.total
+                    })
+                });
+                var data = await r.json().catch(function(){ return {}; });
+                if (!r.ok) throw new Error(data.detail || 'Error al facturar');
+                var caja = document.getElementById('md-cuerpo').parentElement;
+                if (caja) { caja.classList.remove('max-w-4xl'); caja.classList.add('max-w-lg'); }
+                cerrarModalDist();
+                mostrarToast('✅ Factura emitida · N° ' + (data.numero || '') + ' · CAE: ' + data.cae);
+                facEd = null;
                 cargarPedidos();
-            } catch(e) {
-                mostrarToast('❌ ' + (e.message || 'No se pudo facturar'));
+            } catch (ex) {
+                e.enviando = false;
+                var b2 = document.getElementById('fac-btn-emitir');
+                if (b2) { b2.disabled = false; b2.textContent = '✅ Confirmar y emitir en AFIP'; }
+                mostrarToast('❌ ' + (ex.message || 'No se pudo facturar'));
             }
         }
 
