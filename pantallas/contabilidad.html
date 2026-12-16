@@ -360,8 +360,8 @@
       var pvNum = f.punto_venta || 0;
       var nroNum = f.numero || 0;
       var nro = String(pvNum).padStart(4,'0')+'-'+String(nroNum).padStart(8,'0');
-      var cliente = f.cliente_b2b || 'Consumidor Final';
-      var clienteCuit = f.cliente_cuit || (f.doc_nro && f.doc_nro!=='0' ? f.doc_nro : '');
+      var cliente = f.razon_social_receptor || f.cliente_b2b || 'Consumidor Final';
+      var clienteCuit = (f.doc_nro && f.doc_nro!=='0' ? f.doc_nro : '') || f.cliente_cuit || '';
       var fechaFmt = (f.fecha||'').split('T')[0].split(' ')[0];
 
       var doc = new jspdf.jsPDF({unit:'mm', format:'a4'});
@@ -437,33 +437,70 @@
 
       var yD = 74;
       // Traer los productos reales del pedido (si viene de un pedido B2B)
+      // Prioridad: detalle guardado al emitir (editor de factura). Si no existe (facturas viejas), se toma el detalle actual del pedido.
       var itemsFactura = [];
-      if (f.id_pedido_b2b) {
+      var snap = null;
+      try { snap = f.detalle_json ? JSON.parse(f.detalle_json) : null; } catch(e) { snap = null; }
+      if (snap && Array.isArray(snap.items) && snap.items.length) {
+        itemsFactura = snap.items.map(function(it){
+          return { producto: it.descripcion, cantidad: it.cantidad, precio_unitario: it.precio_unitario,
+                   descuento_porcentaje: it.descuento_porcentaje, subtotal: it.subtotal };
+        });
+      } else if (f.id_pedido_b2b) {
         try {
           itemsFactura = await fetch(`${API_URL}/pedidos_b2b/${f.id_pedido_b2b}/detalle`, {cache:'no-store'}).then(r=>r.json());
         } catch(e) { itemsFactura = []; }
       }
+      var sinDetalle = false;
       if (!itemsFactura || !itemsFactura.length) {
         // Si no hay detalle (venta directa o error de red), al menos mostramos un renglón con el total
         var descItem = f.id_pedido_b2b ? ('Pedido mayorista #'+f.id_pedido_b2b) : 'Venta de productos';
         itemsFactura = [{ producto: descItem, cantidad: 1, precio_unitario: neto, subtotal: neto }];
+        sinDetalle = true;
       }
+      // Descuento por producto: si precio x cantidad no coincide con el subtotal, se calcula el % real
+      var hayDescProd = itemsFactura.some(function(it){
+        var dp = parseFloat(it.descuento_porcentaje||0);
+        var bruto = parseFloat(it.precio_unitario||0) * parseFloat(it.cantidad||0);
+        return dp > 0 || (it.subtotal != null && Math.abs(bruto - parseFloat(it.subtotal)) > 0.05);
+      });
+      var sumaSubtotales = itemsFactura.reduce(function(a,it){
+        var sub = it.subtotal != null ? parseFloat(it.subtotal) : parseFloat(it.precio_unitario||0)*parseFloat(it.cantidad||1);
+        return a + sub;
+      }, 0);
+      sumaSubtotales = Math.round(sumaSubtotales*100)/100;
+      // Descuento general (de la orden): diferencia entre la suma de ítems y el neto facturado
+      var descGeneralMonto = (!sinDetalle && sumaSubtotales - neto > 0.05) ? Math.round((sumaSubtotales - neto)*100)/100 : 0;
+      var descGeneralPct = descGeneralMonto > 0 && sumaSubtotales > 0 ? Math.round(descGeneralMonto/sumaSubtotales*10000)/100 : 0;
 
+      var cabecera = hayDescProd ? ['Descripcion', 'Cantidad', 'P. Unit.', 'Desc.', 'Subtotal'] : ['Descripcion', 'Cantidad', 'P. Unit.', 'Subtotal'];
       doc.autoTable({
         startY: yD,
         margin: {left: 8, right: 8},
-        head: [['Descripcion', 'Cantidad', 'P. Unit.', 'Subtotal']],
+        head: [cabecera],
         body: itemsFactura.map(function(it){
           var nombreProd = it.producto || it.nombre || 'Producto';
           var cant = it.cantidad != null ? it.cantidad : 1;
           var precioU = it.precio_unitario != null ? parseFloat(it.precio_unitario) : parseFloat(it.subtotal||0);
           var sub = it.subtotal != null ? parseFloat(it.subtotal) : (precioU * cant);
-          return [nombreProd, String(cant), fmt(precioU), fmt(sub)];
+          var bruto = precioU * parseFloat(cant);
+          var dp = parseFloat(it.descuento_porcentaje||0);
+          if (!(dp > 0) && bruto > 0 && bruto - sub > 0.05) dp = Math.round((1 - sub/bruto)*10000)/100;
+          var fila = [nombreProd, String(cant), fmt(precioU)];
+          if (hayDescProd) fila.push(dp > 0 ? (dp + '%') : '-');
+          fila.push(fmt(sub));
+          return fila;
         }),
         theme: 'grid',
         headStyles: {fillColor:[230,230,230], textColor:[0,0,0], fontStyle:'bold', lineWidth:0.3, lineColor:[0,0,0], fontSize:8, halign:'left'},
         styles: {fontSize:8, cellPadding:2, lineWidth:0.3, lineColor:[0,0,0], valign:'middle'},
-        columnStyles: {
+        columnStyles: hayDescProd ? {
+          0: {halign:'left',  cellWidth: 'auto'},
+          1: {halign:'right', cellWidth: 20},
+          2: {halign:'right', cellWidth: 28},
+          3: {halign:'right', cellWidth: 20},
+          4: {halign:'right', cellWidth: 30}
+        } : {
           0: {halign:'left',  cellWidth: 'auto'},
           1: {halign:'right', cellWidth: 25},
           2: {halign:'right', cellWidth: 30},
@@ -475,14 +512,25 @@
       var yT = doc.lastAutoTable.finalY + 12;
       doc.line(W-95, yT-4, W-8, yT-4);
       doc.setFontSize(9);
-      if(tipoLetra==='A'){
-        doc.text('Importe Neto Gravado:', W-95, yT); doc.text(fmt(neto), W-12, yT, {align:'right'});
-        doc.text('IVA 21%:', W-95, yT+6); doc.text(fmt(iva), W-12, yT+6, {align:'right'});
-      } else {
-        doc.text('Subtotal:', W-95, yT); doc.text(fmt(total), W-12, yT, {align:'right'});
+      var yLin = yT;
+      if (descGeneralMonto > 0) {
+        doc.text('Subtotal:', W-95, yLin); doc.text(fmt(sumaSubtotales), W-12, yLin, {align:'right'}); yLin += 6;
+        doc.text('Descuento ' + descGeneralPct + '%:', W-95, yLin); doc.text('- ' + fmt(descGeneralMonto), W-12, yLin, {align:'right'}); yLin += 6;
       }
+      if(tipoLetra==='A'){
+        doc.text('Importe Neto Gravado:', W-95, yLin); doc.text(fmt(neto), W-12, yLin, {align:'right'}); yLin += 6;
+        doc.text('IVA 21%:', W-95, yLin); doc.text(fmt(iva), W-12, yLin, {align:'right'}); yLin += 6;
+      } else if (descGeneralMonto <= 0) {
+        doc.text('Subtotal:', W-95, yLin); doc.text(fmt(total), W-12, yLin, {align:'right'}); yLin += 6;
+      }
+      yT = yLin - 6;
       doc.setFont(undefined,'bold'); doc.setFontSize(12);
-      doc.text('Importe Total: '+fmt(total), W-12, yT+16, {align:'right'});
+      doc.text('Importe Total: '+fmt(total), W-12, yT+10, {align:'right'});
+
+      if (f.observaciones) {
+        doc.setFont(undefined,'normal'); doc.setFontSize(8);
+        doc.text('Obs.: ' + doc.splitTextToSize(String(f.observaciones), W-30).slice(0,3).join('\n'), 10, yT+22);
+      }
 
       // QR + CAE — siempre al pie de página (fijo), independiente del largo del detalle
       var yQR = 250;
