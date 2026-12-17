@@ -39,6 +39,7 @@
     <button class="tab-btn" onclick="cambiarTab('liquidacion')">💰 Liquidación</button>
     <button class="tab-btn" onclick="cambiarTab('feriados')">📅 Feriados</button>
     <button class="tab-btn" onclick="cambiarTab('planilla')">📋 Planilla</button>
+    <button class="tab-btn" onclick="cambiarTab('aguinaldo')">🎁 Aguinaldo</button>
 </div>
 
 <main class="flex-1 overflow-y-auto p-6">
@@ -178,6 +179,32 @@
             <p class="text-gray-600 text-sm text-center py-8">Seleccioná el período y calculá.</p>
         </div>
     </div>
+
+    <!-- PANEL AGUINALDO -->
+    <div id="tab-aguinaldo" class="hidden">
+      <div class="bg-black border border-gray-800 rounded-2xl p-5 mb-5">
+        <div class="flex flex-wrap gap-3 items-end">
+          <div>
+            <label class="block text-xs text-gray-500 font-bold mb-1">Año</label>
+            <input type="number" id="agui-anio" min="2020" max="2100" class="bg-gray-900 border border-gray-700 text-white rounded-lg p-2.5 w-28">
+          </div>
+          <div>
+            <label class="block text-xs text-gray-500 font-bold mb-1">Semestre</label>
+            <select id="agui-sem" class="bg-gray-900 border border-gray-700 text-white rounded-lg p-2.5">
+              <option value="1">1° (ene–jun) · vence 30/06</option>
+              <option value="2">2° (jul–dic) · vence 18/12</option>
+            </select>
+          </div>
+          <button onclick="cargarAguinaldo()" class="bg-neon text-black font-bold px-5 py-2.5 rounded-lg">🎁 Calcular</button>
+          <button onclick="exportarAguinaldoCSV()" class="bg-gray-800 text-gray-200 font-bold px-4 py-2.5 rounded-lg">⬇ CSV</button>
+        </div>
+        <p class="text-gray-500 text-xs mt-3">Aguinaldo = 50% de la <b>mejor remuneración mensual</b> del semestre × (días trabajados ÷ días del semestre). La remuneración sale de las liquidaciones registradas (bruto, antes de descontar anticipos), repartidas por día entre los meses. Podés corregir la base y los días en cada fila antes de registrar el pago.</p>
+      </div>
+      <div id="contenido-aguinaldo">
+        <p class="text-gray-500 text-center py-10">Elegí el semestre y tocá Calcular.</p>
+      </div>
+    </div>
+
 
     <!-- ═══════════════════════════════ FERIADOS ═══════════════════════════════ -->
     <div id="tab-feriados" class="hidden">
@@ -458,17 +485,127 @@
         document.querySelectorAll('.modal-visible').forEach(m=>m.classList.replace('modal-visible','modal-oculto'));
     }
 
+    // ===== AGUINALDO =====
+    var aguiData = null;
+    function aguiMoney(n) { return '$' + (Math.round((parseFloat(n)||0) * 100) / 100).toLocaleString('es-AR', {minimumFractionDigits: 2, maximumFractionDigits: 2}); }
+    function aguiEsc(v) { return String(v == null ? '' : v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+    function initAguinaldo() {
+        var a = document.getElementById('agui-anio');
+        if (!a.value) {
+            var h = new Date();
+            a.value = h.getFullYear();
+            document.getElementById('agui-sem').value = (h.getMonth() >= 6) ? '2' : '1';
+            cargarAguinaldo();
+        }
+    }
+    async function cargarAguinaldo() {
+        var anio = document.getElementById('agui-anio').value, sem = document.getElementById('agui-sem').value;
+        var el = document.getElementById('contenido-aguinaldo');
+        el.innerHTML = '<p class="text-gray-500 text-center py-10">Calculando…</p>';
+        try {
+            var r = await fetch(API + '/api/liquidacion/aguinaldo?anio=' + anio + '&semestre=' + sem);
+            var d = await r.json();
+            if (!r.ok) throw new Error(d.detail || 'Error');
+            aguiData = d;
+            renderAguinaldo();
+        } catch (e) {
+            el.innerHTML = '<p class="text-red-400 text-center py-10">Error: ' + aguiEsc(e.message) + '</p>';
+        }
+    }
+    function aguiCalcFila(i) {
+        var e = aguiData.empleados[i];
+        var base = parseFloat(document.getElementById('agui-base-' + i).value) || 0;
+        var dias = parseInt(document.getElementById('agui-dias-' + i).value) || 0;
+        if (dias > aguiData.dias_semestre) dias = aguiData.dias_semestre;
+        var imp = Math.round(base / 2 * dias / aguiData.dias_semestre * 100) / 100;
+        e._base = base; e._dias = dias; e._importe = imp;
+        document.getElementById('agui-imp-' + i).textContent = aguiMoney(imp);
+        aguiTotal();
+    }
+    function aguiTotal() {
+        var t = 0;
+        aguiData.empleados.forEach(function(e) { t += (e._importe != null ? e._importe : e.aguinaldo); });
+        var el = document.getElementById('agui-total'); if (el) el.textContent = aguiMoney(t);
+    }
+    function renderAguinaldo() {
+        var d = aguiData, el = document.getElementById('contenido-aguinaldo');
+        if (!d.empleados.length) { el.innerHTML = '<p class="text-gray-500 text-center py-10">No hay empleados activos.</p>'; return; }
+        var filas = d.empleados.map(function(e, i) {
+            e._base = e.mejor_importe; e._dias = e.dias_trabajados; e._importe = e.aguinaldo;
+            var meses = e.mensual.map(function(m) {
+                return '<span class="inline-block mr-3 ' + (m.nombre === e.mejor_mes ? 'text-neon font-bold' : '') + '">' + m.nombre + ' ' + aguiMoney(m.importe) + (m.cobertura < 0.9 ? ' <span class="text-amber-400">(' + Math.round(m.cobertura*100) + '%)</span>' : '') + '</span>';
+            }).join('');
+            var avisos = e.avisos.map(function(a) { return '<div class="text-amber-400 text-xs mt-1">⚠️ ' + aguiEsc(a) + '</div>'; }).join('');
+            var accion = e.pagado
+                ? '<div class="text-green-400 text-xs font-bold">✅ Pagado ' + aguiMoney(e.pagado.importe) + '<br>' + aguiEsc((e.pagado.fecha_pago||'').substring(0,10)) + '</div><button onclick="aguiEliminarPago(' + e.pagado.id + ')" class="text-red-400 text-xs underline mt-1">Deshacer</button>'
+                : '<button onclick="aguiPagar(' + i + ')" class="bg-neon text-black font-bold text-xs px-3 py-1.5 rounded-lg">Registrar pago</button>';
+            return '<tr class="border-b border-gray-800 align-top">'
+                + '<td class="p-3"><div class="text-white font-bold">' + aguiEsc(e.apellido) + ', ' + aguiEsc(e.nombre) + '</div>'
+                + '<div class="text-gray-500 text-xs mt-1">Ingreso: <input type="date" value="' + aguiEsc(e.fecha_ingreso || '') + '" onchange="aguiSetIngreso(' + e.id + ', this.value)" class="bg-gray-900 border border-gray-700 text-gray-300 rounded p-0.5 text-xs">' + (e.ingreso_estimado ? ' <span class="text-amber-400">(estimado)</span>' : '') + '</div>'
+                + '<div class="text-gray-500 text-xs mt-1">' + meses + '</div>' + avisos + '</td>'
+                + '<td class="p-3 w-44"><input id="agui-base-' + i + '" type="number" step="any" min="0" value="' + e.mejor_importe + '" oninput="aguiCalcFila(' + i + ')" class="w-full bg-gray-900 border border-gray-700 text-white rounded p-1.5 text-right text-sm"><div class="text-gray-500 text-xs text-right mt-1">Mejor mes: ' + aguiEsc(e.mejor_mes) + '</div></td>'
+                + '<td class="p-3 w-28"><input id="agui-dias-' + i + '" type="number" min="0" max="' + d.dias_semestre + '" value="' + e.dias_trabajados + '" oninput="aguiCalcFila(' + i + ')" class="w-full bg-gray-900 border border-gray-700 text-white rounded p-1.5 text-right text-sm"><div class="text-gray-500 text-xs text-right mt-1">de ' + d.dias_semestre + '</div></td>'
+                + '<td class="p-3 text-right text-neon font-black text-lg whitespace-nowrap" id="agui-imp-' + i + '">' + aguiMoney(e.aguinaldo) + '</td>'
+                + '<td class="p-3 text-center w-36">' + accion + '</td></tr>';
+        }).join('');
+        el.innerHTML = '<div class="bg-black border border-gray-800 rounded-2xl overflow-hidden"><div class="overflow-x-auto"><table class="w-full text-sm min-w-[760px]">'
+            + '<thead class="text-xs text-gray-500 border-b border-gray-800"><tr><th class="p-3 text-left">Empleado</th><th class="p-3 text-right">Mejor remuneración mensual</th><th class="p-3 text-right">Días trabajados</th><th class="p-3 text-right">Aguinaldo</th><th class="p-3"></th></tr></thead>'
+            + '<tbody>' + filas + '</tbody>'
+            + '<tfoot class="bg-gray-900 font-bold"><tr><td colspan="3" class="p-3 text-gray-400">TOTAL A PAGAR (vence ' + aguiEsc(d.vencimiento.split('-').reverse().join('/')) + ')</td><td class="p-3 text-right text-neon text-xl" id="agui-total">' + aguiMoney(d.total) + '</td><td></td></tr></tfoot>'
+            + '</table></div></div>';
+    }
+    async function aguiSetIngreso(idEmp, fecha) {
+        try {
+            var r = await fetch(API + '/api/liquidacion/aguinaldo/ingreso/' + idEmp, {method:'PUT', headers:{'Content-Type':'application/json'}, body: JSON.stringify({fecha_ingreso: fecha})});
+            if (!r.ok) throw new Error('No se pudo guardar');
+            cargarAguinaldo();
+        } catch (e) { alert('Error: ' + e.message); }
+    }
+    async function aguiPagar(i) {
+        var e = aguiData.empleados[i];
+        aguiCalcFila(i);
+        if (!(e._importe > 0)) { alert('El aguinaldo es 0: revisá la base y los días.'); return; }
+        if (!confirm('Registrar aguinaldo de ' + e.apellido + ', ' + e.nombre + ' por ' + aguiMoney(e._importe) + '?\n(Solo deja el registro; el pago en sí lo hacés vos.)')) return;
+        try {
+            var r = await fetch(API + '/api/liquidacion/aguinaldo/pagar', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({
+                id_empleado: e.id, anio: aguiData.anio, semestre: aguiData.semestre,
+                mejor_remuneracion: e._base, dias_trabajados: e._dias, dias_semestre: aguiData.dias_semestre})});
+            var d = await r.json().catch(function(){ return {}; });
+            if (!r.ok) throw new Error(d.detail || 'Error');
+            cargarAguinaldo();
+        } catch (ex) { alert('Error: ' + ex.message); }
+    }
+    async function aguiEliminarPago(id) {
+        if (!confirm('¿Deshacer el registro de este aguinaldo?')) return;
+        await fetch(API + '/api/liquidacion/aguinaldo/pago/' + id, {method:'DELETE'});
+        cargarAguinaldo();
+    }
+    function exportarAguinaldoCSV() {
+        if (!aguiData) { alert('Primero calculá.'); return; }
+        var filas = [['Empleado','Ingreso','Mejor mes','Mejor remuneracion','Dias trabajados','Dias semestre','Aguinaldo','Pagado']];
+        aguiData.empleados.forEach(function(e) {
+            filas.push([e.apellido + ', ' + e.nombre, e.fecha_ingreso || '', e.mejor_mes, (e._base != null ? e._base : e.mejor_importe), (e._dias != null ? e._dias : e.dias_trabajados), aguiData.dias_semestre, (e._importe != null ? e._importe : e.aguinaldo), e.pagado ? 'SI' : 'NO']);
+        });
+        var csv = '\uFEFF' + filas.map(function(f) { return f.map(function(c) { return '"' + String(c).replace(/"/g,'""') + '"'; }).join(';'); }).join('\n');
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv;charset=utf-8'}));
+        a.download = 'aguinaldo_' + aguiData.anio + '_S' + aguiData.semestre + '.csv';
+        document.body.appendChild(a); a.click(); a.remove();
+    }
+    
+    
     // ── TABS ──
     var tabActual = 'nomina';
     function cambiarTab(tab) {
         tabActual = tab;
-        const tabs = ['nomina','fichajes','anticipos','liquidacion','feriados','planilla'];
+        const tabs = ['nomina','fichajes','anticipos','liquidacion','feriados','planilla','aguinaldo'];
         document.querySelectorAll('.tab-btn').forEach((b,i)=>b.classList.toggle('activo',tabs[i]===tab));
         tabs.forEach(t=>document.getElementById('tab-'+t).classList.toggle('hidden',t!==tab));
         if (tab==='fichajes') { cargarFichajes(); verificarLogistica(); }
         if (tab==='anticipos') cargarAnticipos();
         if (tab==='feriados' && !document.getElementById('tabla-feriados-container').dataset.cargado) cargarFeriados();
         if (tab==='planilla') iniciarPlanillaAdmin();
+        if (tab==='aguinaldo') initAguinaldo();
     }
 
     // ══════════════════════════════════════════════════
