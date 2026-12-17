@@ -5063,6 +5063,192 @@ def marcar_anticipo_pagado(id_anticipo: int, pagado: bool = True):
     finally:
         liberar_conexion(conn)
 
+# ==============================================================================
+# AGUINALDO (SAC) — Ley 23.041: 50% de la mejor remuneración mensual del semestre,
+# proporcional a los días trabajados. Se paga al 30/06 y al 18/12 (con 4 días hábiles de gracia).
+# ==============================================================================
+def _migrar_aguinaldo(cur, conn):
+    for sql in [
+        "ALTER TABLE empleados ADD COLUMN IF NOT EXISTS fecha_ingreso DATE",
+        """CREATE TABLE IF NOT EXISTS pagos_aguinaldo (
+            id SERIAL PRIMARY KEY,
+            id_empleado INTEGER NOT NULL,
+            anio INTEGER NOT NULL,
+            semestre INTEGER NOT NULL,
+            mejor_remuneracion NUMERIC(12,2) NOT NULL DEFAULT 0,
+            dias_trabajados INTEGER NOT NULL DEFAULT 0,
+            dias_semestre INTEGER NOT NULL DEFAULT 0,
+            importe NUMERIC(12,2) NOT NULL DEFAULT 0,
+            observaciones TEXT,
+            fecha_pago TIMESTAMP DEFAULT NOW(),
+            UNIQUE (id_empleado, anio, semestre)
+        )""",
+    ]:
+        try:
+            cur.execute(sql); conn.commit()
+        except Exception:
+            conn.rollback()
+
+@app.get("/api/liquidacion/aguinaldo")
+def calcular_aguinaldo(anio: Optional[int] = None, semestre: Optional[int] = None):
+    """Calcula el aguinaldo de cada empleado activo a partir de los pagos de sueldo registrados.
+    Cada pago (bruto, pago_horas) se reparte por día entre los meses que cubre; la base es el MEJOR mes del semestre."""
+    import datetime, calendar
+    hoy = datetime.date.today()
+    anio = anio or hoy.year
+    semestre = semestre if semestre in (1, 2) else (2 if hoy.month >= 7 else 1)
+    ini = datetime.date(anio, 1, 1) if semestre == 1 else datetime.date(anio, 7, 1)
+    fin = datetime.date(anio, 6, 30) if semestre == 1 else datetime.date(anio, 12, 31)
+    dias_sem = (fin - ini).days + 1
+    meses = [ini.month + i for i in range(6)]
+    nombres_mes = ['', 'Ene', 'Feb', 'Mar', 'Abr', 'May', 'Jun', 'Jul', 'Ago', 'Sep', 'Oct', 'Nov', 'Dic']
+
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        _migrar_aguinaldo(cur, conn)
+        cur.execute("""SELECT id, nombre, apellido, fecha_ingreso::text AS fecha_ingreso
+                       FROM empleados WHERE COALESCE(activo,true)=true ORDER BY apellido, nombre""")
+        empleados = fetchall_dict(cur)
+        try:
+            cur.execute("""SELECT id_empleado, fecha_desde, fecha_hasta, COALESCE(pago_horas,0) AS pago_horas
+                           FROM pagos_sueldo WHERE fecha_hasta >= %s AND fecha_desde <= %s""", (ini, fin))
+            pagos = fetchall_dict(cur)
+            cur.execute("SELECT id_empleado, MIN(fecha_desde) AS primero FROM pagos_sueldo GROUP BY id_empleado")
+            primero = {r['id_empleado']: r['primero'] for r in cur.fetchall()}
+        except Exception:
+            conn.rollback(); pagos = []; primero = {}
+        cur.execute("""SELECT id, id_empleado, importe, fecha_pago::text AS fecha_pago FROM pagos_aguinaldo
+                       WHERE anio=%s AND semestre=%s""", (anio, semestre))
+        ya_pagados = {r['id_empleado']: r for r in cur.fetchall()}
+
+        por_emp = {}
+        for pg in pagos:
+            por_emp.setdefault(pg['id_empleado'], []).append(pg)
+
+        salida = []
+        for e in empleados:
+            mensual = {m: 0.0 for m in meses}
+            cubiertos = {m: 0 for m in meses}
+            for pg in por_emp.get(e['id'], []):
+                d0, d1 = pg['fecha_desde'], pg['fecha_hasta']
+                if hasattr(d0, 'date'): d0 = d0.date()
+                if hasattr(d1, 'date'): d1 = d1.date()
+                n = (d1 - d0).days + 1
+                if n <= 0:
+                    continue
+                por_dia = float(pg['pago_horas'] or 0) / n
+                d = max(d0, ini)
+                while d <= min(d1, fin):
+                    mensual[d.month] += por_dia
+                    cubiertos[d.month] += 1
+                    d += datetime.timedelta(days=1)
+            detalle = []
+            for m in meses:
+                dm = calendar.monthrange(anio, m)[1]
+                detalle.append({"mes": m, "nombre": nombres_mes[m], "importe": round(mensual[m], 2),
+                                "cobertura": round(min(cubiertos[m] / dm, 1.0), 2)})
+            mejor = max(detalle, key=lambda x: x['importe'])
+            avisos = []
+            # Fecha de ingreso: la cargada, o estimada por el primer pago si no hay pagos anteriores al semestre
+            ingreso = None
+            estimado = False
+            if e.get('fecha_ingreso'):
+                ingreso = datetime.date.fromisoformat(e['fecha_ingreso'][:10])
+            else:
+                pr = primero.get(e['id'])
+                if pr is not None:
+                    if hasattr(pr, 'date'): pr = pr.date()
+                    if pr > ini:
+                        ingreso = pr; estimado = True
+                        avisos.append("Ingreso estimado por el primer pago registrado; cargá la fecha real.")
+            desde_trab = max(ini, ingreso) if ingreso else ini
+            dias_trab = max((fin - desde_trab).days + 1, 0)
+            if mejor['importe'] <= 0:
+                avisos.append("Sin pagos de sueldo registrados en el semestre.")
+            elif mejor['cobertura'] < 0.9 and not (ingreso and ingreso > ini):
+                avisos.append(f"El mejor mes ({mejor['nombre']}) tiene liquidaciones incompletas ({int(mejor['cobertura']*100)}%): revisá la base.")
+            aguinaldo = round(mejor['importe'] / 2.0 * dias_trab / dias_sem, 2)
+            pagado = ya_pagados.get(e['id'])
+            salida.append({
+                "id": e['id'], "nombre": e['nombre'], "apellido": e['apellido'],
+                "fecha_ingreso": ingreso.isoformat() if ingreso else None, "ingreso_estimado": estimado,
+                "mensual": detalle, "mejor_mes": mejor['nombre'], "mejor_importe": mejor['importe'],
+                "dias_trabajados": dias_trab, "dias_semestre": dias_sem, "aguinaldo": aguinaldo,
+                "avisos": avisos,
+                "pagado": ({"id": pagado['id'], "importe": float(pagado['importe']), "fecha_pago": pagado['fecha_pago']} if pagado else None),
+            })
+        return {"anio": anio, "semestre": semestre, "desde": ini.isoformat(), "hasta": fin.isoformat(),
+                "dias_semestre": dias_sem, "empleados": salida,
+                "total": round(sum(x['aguinaldo'] for x in salida), 2),
+                "vencimiento": f"{anio}-06-30" if semestre == 1 else f"{anio}-12-18"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+@app.put("/api/liquidacion/aguinaldo/ingreso/{id_emp}")
+def aguinaldo_set_ingreso(id_emp: int, data: dict = Body(...)):
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor()
+        _migrar_aguinaldo(cur, conn)
+        f = (data.get('fecha_ingreso') or '').strip() or None
+        cur.execute("UPDATE empleados SET fecha_ingreso=%s WHERE id=%s", (f, id_emp))
+        conn.commit()
+        return {"status": "ok"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+@app.post("/api/liquidacion/aguinaldo/pagar")
+def aguinaldo_pagar(data: dict = Body(...)):
+    """Registra el pago del aguinaldo de un empleado (con la base y días que se hayan confirmado en pantalla)."""
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        _migrar_aguinaldo(cur, conn)
+        id_emp = int(data['id_empleado']); anio = int(data['anio']); sem = int(data['semestre'])
+        base = float(data.get('mejor_remuneracion') or 0)
+        dias = int(data.get('dias_trabajados') or 0)
+        dias_sem = int(data.get('dias_semestre') or 0)
+        if sem not in (1, 2) or base <= 0 or dias <= 0 or dias_sem <= 0 or dias > dias_sem:
+            raise HTTPException(status_code=400, detail="Datos de aguinaldo inválidos.")
+        importe = round(base / 2.0 * dias / dias_sem, 2)  # siempre recalculado en el servidor
+        cur.execute("SELECT id FROM pagos_aguinaldo WHERE id_empleado=%s AND anio=%s AND semestre=%s", (id_emp, anio, sem))
+        if cur.fetchone():
+            raise HTTPException(status_code=409, detail="El aguinaldo de este empleado y semestre ya está registrado. Eliminá el registro anterior para corregirlo.")
+        cur.execute("""INSERT INTO pagos_aguinaldo (id_empleado, anio, semestre, mejor_remuneracion, dias_trabajados, dias_semestre, importe, observaciones)
+                       VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                    (id_emp, anio, sem, base, dias, dias_sem, importe, (data.get('observaciones') or None)))
+        nuevo = cur.fetchone()['id']
+        conn.commit()
+        return {"status": "ok", "id": nuevo, "importe": importe}
+    except HTTPException:
+        conn.rollback(); raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
+@app.delete("/api/liquidacion/aguinaldo/pago/{id_pago}")
+def aguinaldo_eliminar_pago(id_pago: int):
+    conn = obtener_conexion()
+    try:
+        cur = conn.cursor()
+        cur.execute("DELETE FROM pagos_aguinaldo WHERE id=%s", (id_pago,))
+        conn.commit()
+        return {"status": "ok"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=400, detail=str(e))
+    finally:
+        liberar_conexion(conn)
+
 @app.get("/api/liquidacion/historial_anual/{id_empleado}")
 def historial_anual_empleado(id_empleado: int, anio: Optional[int] = None):
     """Historial anual de pagos + anticipos de un empleado (para aguinaldo y vacaciones)."""
