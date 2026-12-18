@@ -1365,7 +1365,7 @@
                     <td class="p-4 font-bold text-white">${p.es_combo ? '🎁 ' : ''}${p.nombre}${p.es_combo ? ' <span class="text-xs text-yellow-400 font-normal">(combo)</span>' : ''}</td>
                     <td class="p-4 text-gray-400 text-xs">${p.categoria||'—'}</td>
                     <td class="p-4 text-right text-neon font-bold">${fmt(p.precio)}</td>
-                    <td class="p-4 text-right ${bajo?'text-red-400 font-bold':'text-white'}">${stock}${bajo?' ⚠️':''}</td>
+                    <td class="p-4 text-right ${p.es_combo ? ((p.stock_combo||0)<=0 ? 'text-red-400 font-bold' : 'text-yellow-400 font-bold') : (bajo?'text-red-400 font-bold':'text-white')}">${p.es_combo ? ('🎁 ' + (p.stock_combo||0) + ' <span class="text-xs font-normal text-gray-500">combos</span>') : (stock + (bajo?' ⚠️':''))}</td>
                     <td class="p-4 text-right">
                         ${vendidoMes > 0
                             ? `<span class="text-neon font-bold">${vendidoMes} u</span>`

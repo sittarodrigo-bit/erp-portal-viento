@@ -838,6 +838,7 @@
                         if (n < disp) disp = n;
                     });
                     if (!isFinite(disp)) disp = 0;
+                    if (p.stock_combo != null) disp = p.stock_combo;
                     stockTxt = disp <= 0 ? '<span class="text-red-500">🎁 Sin stock</span>' : '<span class="text-yellow-400">🎁 Combo · alcanza p/ ' + disp + '</span>';
                 }
                 else if (stock <= 0) stockTxt = '<span class="text-red-500">Sin stock</span>';

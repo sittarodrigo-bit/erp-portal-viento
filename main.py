@@ -6664,6 +6664,16 @@ def pos_listar_productos(id_local: int):
                     _p['componentes'] = json.loads(_c)
                 except Exception:
                     _p['componentes'] = None
+        # Stock disponible de cada combo = lo que alcanza con el stock de sus componentes
+        _stock_por_id = {_p['id']: float(_p.get('stock') or 0) for _p in productos}
+        for _p in productos:
+            if _p.get('es_combo') and isinstance(_p.get('componentes'), list) and _p['componentes']:
+                _disp = None
+                for _c in _p['componentes']:
+                    _cant = float(_c.get('cantidad') or 1) or 1
+                    _n = int(_stock_por_id.get(_c.get('id_producto'), 0) // _cant)
+                    _disp = _n if _disp is None else min(_disp, _n)
+                _p['stock_combo'] = max(_disp or 0, 0)
         ids = [p['id'] for p in productos]
         # Variantes de todos los productos en UNA consulta
         variantes_por_prod = {}
