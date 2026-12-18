@@ -172,6 +172,14 @@ def _migrar_bd():
                 error TEXT
             )
         """)
+        # Combos de productos en locales (es_combo + componentes JSON: [{id_producto, nombre, cantidad}])
+        for _sql in ("ALTER TABLE pos_productos ADD COLUMN IF NOT EXISTS es_combo BOOLEAN DEFAULT false",
+                     "ALTER TABLE pos_productos ADD COLUMN IF NOT EXISTS componentes JSONB"):
+            try:
+                cur.execute(_sql)
+                conn.commit()
+            except Exception:
+                conn.rollback()
         # Snapshot editable de la factura B2B (detalle, observaciones, razón social del receptor)
         for _col in ('detalle_json TEXT', 'observaciones TEXT', 'razon_social_receptor TEXT'):
             try:
@@ -6649,6 +6657,13 @@ def pos_listar_productos(id_local: int):
         productos = fetchall_dict(cur)
         if not productos:
             return []
+        for _p in productos:
+            _c = _p.get('componentes')
+            if isinstance(_c, str):
+                try:
+                    _p['componentes'] = json.loads(_c)
+                except Exception:
+                    _p['componentes'] = None
         ids = [p['id'] for p in productos]
         # Variantes de todos los productos en UNA consulta
         variantes_por_prod = {}

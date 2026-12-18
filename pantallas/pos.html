@@ -829,7 +829,18 @@
                 var stock = parseFloat(p.stock) || 0;
                 var alerta = parseFloat(p.stock_alerta) || 0;
                 var stockTxt;
-                if (stock <= 0) stockTxt = '<span class="text-red-500">Sin stock</span>';
+                if (p.es_combo && Array.isArray(p.componentes) && p.componentes.length) {
+                    // Combo: disponibles = lo que alcanza con el stock de sus componentes
+                    var disp = Infinity;
+                    p.componentes.forEach(function(c) {
+                        var comp = productosLocal.find(function(x){ return x.id === c.id_producto; });
+                        var n = comp ? Math.floor((parseFloat(comp.stock) || 0) / (parseFloat(c.cantidad) || 1)) : 0;
+                        if (n < disp) disp = n;
+                    });
+                    if (!isFinite(disp)) disp = 0;
+                    stockTxt = disp <= 0 ? '<span class="text-red-500">🎁 Sin stock</span>' : '<span class="text-yellow-400">🎁 Combo · alcanza p/ ' + disp + '</span>';
+                }
+                else if (stock <= 0) stockTxt = '<span class="text-red-500">Sin stock</span>';
                 else if (alerta > 0 && stock <= alerta) stockTxt = '<span class="text-yellow-400">Stock: ' + stock + '</span>';
                 else stockTxt = '<span class="text-gray-600">Stock: ' + stock + '</span>';
                 var div = document.createElement('button');

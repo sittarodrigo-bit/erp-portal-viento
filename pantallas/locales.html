@@ -393,6 +393,21 @@
                     <input type="number" id="prod-alerta" step="0.01" value="0" class="w-full bg-black border border-gray-700 text-white rounded p-2 text-sm">
                 </div>
             </div>
+            <!-- COMBO -->
+            <label class="flex items-center gap-3 mb-3 cursor-pointer select-none">
+                <input type="checkbox" id="prod-es-combo" onchange="comboToggle()" class="w-4 h-4 accent-yellow-400">
+                <span class="text-sm text-gray-300">🎁 Es un combo (se vende a un precio y descuenta el stock de otros productos)</span>
+            </label>
+            <div id="combo-seccion" class="hidden bg-black border border-gray-800 rounded-lg p-3 mb-3">
+                <p class="text-gray-400 text-xs font-bold uppercase mb-2">Productos que incluye</p>
+                <div class="flex gap-2 mb-2">
+                    <select id="combo-sel" class="flex-1 min-w-0 bg-gray-900 border border-gray-700 text-white rounded p-2 text-sm"></select>
+                    <input type="number" id="combo-cant" value="1" min="1" step="1" class="w-16 bg-gray-900 border border-gray-700 text-white rounded p-2 text-sm text-right">
+                    <button type="button" onclick="comboAgregar()" class="bg-gray-800 hover:bg-gray-700 text-white font-bold px-3 rounded text-sm">+ Agregar</button>
+                </div>
+                <div id="combo-lista" class="space-y-1 mb-2"></div>
+                <p class="text-gray-500 text-xs">Suma a precio normal: <b id="combo-suma" class="text-gray-300">$0</b> · Poné abajo el precio del combo.</p>
+            </div>
             <label class="flex items-center gap-3 mb-4 cursor-pointer select-none">
                 <input type="checkbox" id="prod-descuento-efectivo" class="w-4 h-4 accent-yellow-400">
                 <span class="text-sm text-gray-300">Aplica descuento por efectivo</span>
@@ -1331,6 +1346,7 @@
                 fetch(`${API_URL}/locales/${localActual.id}/mas_vendidos?desde=${mesDesde}&orden=unidades`).then(r=>r.json()).catch(()=>[])
             ]);
 
+            productosLocalCache = lista;
             // Mapear vendidos por nombre de producto
             var mapVendidos = {};
             vendidos.forEach(v => { mapVendidos[(v.nombre_producto||'').toLowerCase()] = v.unidades; });
@@ -1346,7 +1362,7 @@
                 tr.className = 'hover:bg-gray-900 transition fila-prod-local';
                 tr.setAttribute('data-buscar', ((p.nombre||'') + ' ' + (p.sku||'') + ' ' + (p.categoria||'')).toLowerCase());
                 tr.innerHTML = `
-                    <td class="p-4 font-bold text-white">${p.nombre}</td>
+                    <td class="p-4 font-bold text-white">${p.es_combo ? '🎁 ' : ''}${p.nombre}${p.es_combo ? ' <span class="text-xs text-yellow-400 font-normal">(combo)</span>' : ''}</td>
                     <td class="p-4 text-gray-400 text-xs">${p.categoria||'—'}</td>
                     <td class="p-4 text-right text-neon font-bold">${fmt(p.precio)}</td>
                     <td class="p-4 text-right ${bajo?'text-red-400 font-bold':'text-white'}">${stock}${bajo?' ⚠️':''}</td>
@@ -1394,6 +1410,49 @@
             if (cont) cont.textContent = q ? (visibles + ' de ' + filas.length + ' productos') : (filas.length + ' productos');
         }
 
+        // ── COMBOS ──
+        var comboItems = [];
+        var productosLocalCache = [];
+        function comboToggle() {
+            var on = document.getElementById('prod-es-combo').checked;
+            document.getElementById('combo-seccion').classList.toggle('hidden', !on);
+            var precio = document.getElementById('prod-precio');
+            // El precio normal se edita en "Costos y precios"; el del combo se define acá
+            precio.readOnly = !on;
+            precio.classList.toggle('text-gray-400', !on);
+            precio.classList.toggle('text-white', on);
+            if (on) comboRender();
+        }
+        function comboRender() {
+            var idActual = parseInt(document.getElementById('prod-id').value) || 0;
+            var sel = document.getElementById('combo-sel');
+            sel.innerHTML = productosLocalCache
+                .filter(function(x){ return !x.es_combo && x.id !== idActual; })
+                .map(function(x){ return '<option value="' + x.id + '">' + String(x.nombre).replace(/</g,'&lt;') + ' ($' + (parseFloat(x.precio)||0).toLocaleString('es-AR') + ')</option>'; }).join('');
+            var lista = document.getElementById('combo-lista');
+            lista.innerHTML = comboItems.length ? comboItems.map(function(c, i) {
+                return '<div class="flex items-center justify-between bg-gray-900 rounded px-2 py-1 text-sm"><span class="text-white">' + c.cantidad + ' × ' + String(c.nombre).replace(/</g,'&lt;') + '</span><button type="button" onclick="comboQuitar(' + i + ')" class="text-red-400 hover:text-red-300">×</button></div>';
+            }).join('') : '<p class="text-gray-600 text-xs">Todavía no agregaste productos.</p>';
+            var suma = 0;
+            comboItems.forEach(function(c) {
+                var pr = productosLocalCache.find(function(x){ return x.id === c.id_producto; });
+                suma += (pr ? (parseFloat(pr.precio)||0) : 0) * c.cantidad;
+            });
+            document.getElementById('combo-suma').textContent = '$' + suma.toLocaleString('es-AR');
+        }
+        function comboAgregar() {
+            var idp = parseInt(document.getElementById('combo-sel').value);
+            var cant = parseFloat(document.getElementById('combo-cant').value) || 0;
+            if (!idp || cant <= 0) return;
+            var pr = productosLocalCache.find(function(x){ return x.id === idp; });
+            if (!pr) return;
+            var ex = comboItems.find(function(c){ return c.id_producto === idp; });
+            if (ex) ex.cantidad += cant; else comboItems.push({id_producto: idp, nombre: pr.nombre, cantidad: cant});
+            document.getElementById('combo-cant').value = 1;
+            comboRender();
+        }
+        function comboQuitar(i) { comboItems.splice(i, 1); comboRender(); }
+
         function abrirModalProducto(p) {
             document.getElementById('prod-titulo').textContent = p && p.id ? 'Editar producto' : 'Nuevo producto';
             document.getElementById('prod-id').value = p && p.id ? p.id : '';
@@ -1403,6 +1462,12 @@
             document.getElementById('prod-stock').value = p ? (p.stock||0) : 0;
             document.getElementById('prod-alerta').value = p ? (p.stock_alerta||0) : 0;
             document.getElementById('prod-descuento-efectivo').checked = p ? !!p.descuento_efectivo : false;
+            // Combo
+            comboItems = (p && p.es_combo && Array.isArray(p.componentes))
+                ? p.componentes.map(function(c){ return {id_producto: c.id_producto, nombre: c.nombre, cantidad: parseFloat(c.cantidad)||1}; })
+                : [];
+            document.getElementById('prod-es-combo').checked = !!(p && p.es_combo);
+            comboToggle();
             document.getElementById('modal-producto').classList.replace('modal-oculto','modal-visible');
             // Poblar selector de producto de fábrica
             poblarSelectFabrica(p);
@@ -1453,11 +1518,20 @@
                 categoria: document.getElementById('prod-categoria').value.trim()||null,
                 stock: parseFloat(document.getElementById('prod-stock').value)||0,
                 stock_alerta: parseFloat(document.getElementById('prod-alerta').value)||0,
-                descuento_efectivo: document.getElementById('prod-descuento-efectivo').checked
+                descuento_efectivo: document.getElementById('prod-descuento-efectivo').checked,
+                es_combo: document.getElementById('prod-es-combo').checked,
+                componentes: null
             };
             if (!data.nombre) { alert('Poné un nombre.'); return; }
+            if (data.es_combo) {
+                if (!comboItems.length) { alert('Agregá al menos un producto al combo.'); return; }
+                if (!(data.precio > 0)) { alert('Poné el precio del combo.'); return; }
+                data.componentes = comboItems.map(function(c){ return {id_producto: c.id_producto, nombre: c.nombre, cantidad: c.cantidad}; });
+                data.stock = 0; data.stock_alerta = 0; // el stock de un combo sale de sus componentes
+            }
             const url = id ? `${API_URL}/pos/productos/${id}` : `${API_URL}/pos/productos`;
-            await fetch(url, { method: id?'PUT':'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data) });
+            var rg = await fetch(url, { method: id?'PUT':'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(data) });
+            if (!rg.ok) { var eg = await rg.json().catch(function(){ return {}; }); alert('No se pudo guardar: ' + (eg.detail || rg.status)); return; }
             cerrarModales(); cargarProductos();
         }
 
