@@ -7244,6 +7244,10 @@ def pos_clientes_descuento_check(telefono: str, id_local: int):
     finally:
         liberar_conexion(conn)
 
+# Ruleta de descuentos pública (/ruleta). APAGADA por defecto. Para volver a encenderla:
+# variable de entorno RULETA_ACTIVA=1 en Railway. Los cupones ya emitidos siguen valiendo en el POS.
+RULETA_ACTIVA = os.environ.get("RULETA_ACTIVA", "0") == "1"
+
 class RuletaGiroRequest(BaseModel):
     nombre: str
     telefono: str
@@ -7257,6 +7261,8 @@ def ruleta_obtener_premio():
     Cada 20 giros (global) fuerza un 20%. El resto sigue distribución normal.
     Distribución normal: 10%×4, 5%×2, 15%×1 → no incluye 20% (reservado al múltiplo de 20).
     """
+    if not RULETA_ACTIVA:
+        return {"ok": False, "mensaje": "La ruleta de descuentos ya no está disponible."}
     import random
     conn = obtener_conexion()
     try:
@@ -7281,6 +7287,8 @@ def ruleta_obtener_premio():
 @app.post("/api/pos/ruleta/girar")
 def pos_ruleta_girar(data: RuletaGiroRequest):
     """Genera un código de descuento para la ruleta pública. Una vez por número de teléfono."""
+    if not RULETA_ACTIVA:
+        return {"ok": False, "mensaje": "La ruleta de descuentos ya no está disponible."}
     import random
     conn = obtener_conexion()
     try:
@@ -11640,6 +11648,10 @@ def validar_cupon_ruleta(codigo: str):
 
 @app.get("/ruleta")
 def route_ruleta():
+    if not RULETA_ACTIVA:
+        return HTMLResponse(content="""<!doctype html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Portal del Viento</title></head>
+<body style="margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#000;color:#fff;font-family:system-ui,sans-serif;text-align:center;padding:24px">
+<div><div style="font-size:56px">🎡</div><h1 style="color:#e4fc74;margin:12px 0 6px">La ruleta ya terminó</h1><p style="color:#9ca3af">Gracias por participar. ¡Seguinos en Instagram para las próximas promos!</p></div></body></html>""")
     return serve_html("ruleta.html")
 
 @app.get("/analisis-horarios")
